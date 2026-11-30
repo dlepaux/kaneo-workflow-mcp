@@ -62,7 +62,7 @@ from the environment:
 | --- | --- |
 | `KANEO_API_URL` | The instance origin, with or without `/api`. Required. Plain `http` is refused except for loopback hosts. |
 | `KANEO_API_KEY` | A Kaneo API key, sent as a Bearer token. Required. |
-| `KANEO_SPRINT_PROJECT` | The slug of a project that holds one card per sprint. Optional: leave it unset if you don't run sprints. |
+| `KANEO_SPRINT_PROJECT` | The slug of a project that holds one card per sprint, whose goals name the sprint's epics. Optional for the server: leave it unset if you don't run sprints. The `unserved` command requires it. |
 
 A Claude Code entry, for example:
 
@@ -89,7 +89,10 @@ columns and, if they are there, from lines in the project description:
 | `Work in progress: <column>` | The column `start_card` moves cards into, and that plain moves cannot enter or leave. | The column with slug `doing`, else `in-progress` (Kaneo's default *In Progress*). If there is neither, `start_card` refuses. |
 | `Column limit: <column> holds at most <n> cards` | The work-in-progress cap. The column must be the work-in-progress column, and `1 card` reads too. A line that does not parse, or that caps another column, is an error, never a silent "no cap". | No cap. |
 | `New cards go to: <column>` | Where `file_card` puts a card when no column is given. | The first column that is neither the work-in-progress column nor the final one. |
-| `Epic label: <label>` | Kaneo has no epics, so this label marks them. A card serves an epic when it carries the label or sits under a card that does, through `subtask` links, within four levels. Work started from Sprint, moved into Sprint (or moved there again), or filed into Sprint without `serves`, that serves no epic gets ` · serves no epic` on its answer. The write still happens: it is a warning, and a search cut short by its bound stays silent. `serves` on `file_card` and `start_card` needs this line, and refuses a goal that does not reach an epic, or that its search finds sitting under the card itself (the search is bounded, so a loop past the bound goes unseen). | No epic checks, and no warning. |
+| `Epic label: epic` | Turns the epic checks on. Kaneo has no epics, so the workspace label `epic` marks them; the label name is fixed, and any other value is an error. See [Epics and sprint goals](#epics-and-sprint-goals). | No epic checks, and no notes. `serves` is refused. |
+
+A rule line counts only at the start of a line, after an optional list marker (`- `, `* `
+or `+ `), so prose that mentions a phrase mid-sentence states no rule.
 
 Columns are matched by slug or by name, ignoring case and punctuation: `To Do`, `to-do`
 and `todo` all match. The final column is the one Kaneo marks final, and only
@@ -100,6 +103,51 @@ and that is allowed.
 that does not resolve on the board, moves the work-in-progress column or raises its
 cap. Lowering the cap or adding a line is fine. The agents that call the server work
 under these rules, so loosening them is done in Kaneo itself.
+
+### Epics and sprint goals
+
+With `Epic label: epic` stated, the board follows one goal model:
+
+- **An epic is a goal, not work.** A card labelled `epic` is never pulled: starting it,
+  or bringing it into Sprint, answers ` · an epic is not pulled`.
+- **A sprint names its epics.** When `KANEO_SPRINT_PROJECT` is set, the open sprint card
+  states its goals as lines that name epics by ticket, after `advances ` (in any case) and
+  up to the next dash (`—`, `–` or ` - `):
+  `- Ship the importer: advances ABC-40, ABC-41 — first user by Friday`. Only an open
+  epic counts: a named card that is not one, or an epic already closed, is ignored, and
+  `unserved` reports it.
+- **Planned work sits under one of them.** A card is planned when it is started from
+  Sprint, moved or filed into Sprint, or linked `related` to an open sprint card. It should
+  have a `related` link to an open sprint card, and sit under an open epic through
+  `subtask` links, within four levels; when the sprint names epics, under one of those.
+  A closed epic (one in its project's final column) does not count.
+- **`serves` names the goal.** On `start_card` and `file_card` it takes an open epic, or
+  a card directly under one, and links it as the card's parent. A deeper card, a closed
+  one, a card under no open epic, or one sitting under the card itself is refused before
+  anything is written. The search for that last case is bounded like the others, so a
+  loop more than four levels up, or past seven parents, goes unseen.
+
+Every check but `serves` is a note, never a refusal: the write happens, and the answer
+says what is off (see the write answers under Tools). A search cut short by its bound
+says nothing; a check that fails on an API error says ` · epic check failed: <error>`.
+Work started outside Sprint is unplanned, and only the epic rule applies to it.
+
+To list every planned card that breaks the model, run the binary with the `unserved`
+command and the board slugs, under the same environment as the server (here
+`KANEO_SPRINT_PROJECT` is required):
+
+```sh
+kaneo-workflow-mcp unserved ABC OPS
+```
+
+It prints one `<ticket>\t<problem>` line per finding and nothing when all is well:
+sprint cards that name no open epic, a ticket that does not exist, or one that is not an
+open epic, then each board's Sprint
+column and the work-in-progress cards linked to an open sprint. A board without the line
+prints `<slug>\tepic checks are off: no "Epic label: epic" line`. It exits 0 with or
+without findings, and 1, with the reason on stderr, when it cannot read the boards.
+
+### Pausing
 
 `pause_card` takes a card out of the work-in-progress column, and refuses a card that is
 not in it. The card goes to `sprint`
@@ -130,7 +178,7 @@ Provenance: who decided
 | Tool | What it does |
 | --- | --- |
 | `card_brief` | Header (with the start and due dates), labels, relations, every DECISION comment, the newest comments and the description, in one call. |
-| `start_card` | Refuses at the cap, otherwise posts START and moves the card to the work-in-progress column. A card already there is being taken over, so the cap does not apply. `serves` names the goal (an epic, or a card under one) and links it as the card's parent first. |
+| `start_card` | Refuses at the cap, otherwise posts START and moves the card to the work-in-progress column. A card already there is being taken over, so the cap does not apply. `serves` names the goal (an open epic, or a card directly under one) and links it as the card's parent first. |
 | `pause_card` | Posts PAUSE and moves a card in progress out, as described above. `needs_decision` also adds the workspace label `operator-decision`. |
 | `close_card` | Requires evidence, posts DONE and moves the card to the final column. |
 | `decide` | Posts a DECISION comment. Provenance is required. |
@@ -150,9 +198,12 @@ Provenance: who decided
 | `projects` | Every project the key can see, by workspace, with the workspace's label names. |
 
 Writes to a card answer `ok <ticket>`, plus `→ <column>` when the card moved, and
-`· unassigned` when a move to another project dropped the assignee. `start_card`,
-`move_card` and `file_card` add `· serves no epic` when the board states an epic label
-and planned work reaches no epic. Writes to a comment
+`· unassigned` when a move to another project dropped the assignee. On a board that
+states `Epic label: epic`, `start_card`, `move_card`, `file_card` and a `related`
+`link` to the sprint card add a note for each goal-model finding, each after ` · `:
+`an epic is not pulled`, `not linked to an open sprint card`, `serves no epic`,
+`serves none of the sprint's epics (<tickets>)`, or `epic check failed: <error>`.
+Writes to a comment
 answer `ok <comment id>`. `link` and `unlink` answer `ok <ticket> <kind> <ticket>`, and
 `edit_project_description` answers `ok <project id> · <rules>`. Errors come back as tool
 errors that the agent can read.
@@ -169,8 +220,9 @@ which a minor or patch release will not break, is:
 - the record comment formats (`START`, `PAUSE`, `DONE`, `DECISION`), which other tools
   may parse;
 - the write answers listed under Tools, up to the `<rules>` text after `ok <project id> ·`;
-- the environment variables, the command-line flags, the exit codes (0, 1 when the
-  server stops on an error, 2 for an unknown argument), and the release asset names.
+- the environment variables, the command-line flags and commands (`unserved` and its
+  `<ticket>\t<problem>` lines), the exit codes (0, 1 when the server or a command stops
+  on an error, 2 for an unknown argument), and the release asset names.
 
 The server follows the Kaneo API of its release date, and the contract tests check it
 against a real instance. Keeping up with a Kaneo API change behind the same interface

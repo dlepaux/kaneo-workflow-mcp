@@ -4,6 +4,51 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org) within the scope the README declares.
 
+## [1.3.0] - 2026-11-30
+
+One goal model: a sprint names its epics, planned work sits under one of them, and an
+epic is a goal rather than work. Two changes below narrow what 1.2.0 accepted, the epic
+label and mid-line rule phrases. They ship as a minor release because 1.2.0 came out the
+same day and no board states the epic line yet, so nothing that worked stops working;
+it is still declared here.
+
+### Added
+
+- Sprint goals name their epics: lines of the open sprint card that read
+  `advances <TICKET>, <TICKET> — …`, in any case, up to the next `—`, `–` or ` - `.
+  Planned work that sits under none of them gets
+  ` · serves none of the sprint's epics (<tickets>)`. A named card that is not an open
+  epic counts for nothing, so a goal that names plain cards puts no false note on the
+  sprint's work.
+- Planned work with no `related` link to an open sprint card gets
+  ` · not linked to an open sprint card`, and pulling an epic, from Sprint or not, gets
+  ` · an epic is not pulled`.
+- A `related` `link` between a card and an open sprint card checks the card as planned
+  work. A link to a closed sprint card records history and checks nothing.
+- `kaneo-workflow-mcp unserved <SLUG>...` prints every Sprint and in-progress card of
+  those boards that breaks the goal model, one `<ticket>\t<problem>` line each, plus
+  sprint cards that name no open epic, a ticket that does not exist, or one that is not
+  an open epic. It needs
+  `KANEO_SPRINT_PROJECT`, and is meant for a session-start hook.
+- A goal-model check that fails on an API error answers ` · epic check failed: <error>`
+  instead of staying silent. The write still happens.
+
+### Changed
+
+- The epic label is always `epic`, so the line reads `Epic label: epic` and works as an
+  on/off switch. Any other value is an error, read by `project_info` and refused by
+  `edit_project_description`.
+- `serves` takes an open epic or a card directly under one. A goal deeper down, a closed
+  one, or one under no open epic is refused before anything is written.
+- A closed epic, one in its project's final column, no longer counts for any check.
+
+### Fixed
+
+- A rule line counts only at the start of a line, after an optional list marker (`- `,
+  `* ` or `+ `). A phrase quoted mid-sentence, such as prose that mentions
+  `New cards go to:`, no longer states a rule. Every live board read on 2026-11-30 writes
+  its rules at a line start, so none changes reading.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added
@@ -52,6 +97,7 @@ The first public release.
 - Release archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`, with `SHA256SUMS` and build provenance attestations.
 
+[1.3.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.3.0
 [1.2.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.0.0

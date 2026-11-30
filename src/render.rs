@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+use crate::goals::Finding;
+
 use crate::model::{
     Activity, BoardColumn, Column, Comment, Label, Project, Relation, SearchHit, Task,
 };
@@ -364,15 +366,38 @@ pub fn project_rules(description: &str, columns: &[Column]) -> String {
             format!("new cards go to {c}")
         });
     // Only a board that turned the epic checks on says so: the line is optional.
-    match crate::workflow::epic_label(description) {
-        Some(label) => format!("{active} · {cap} · {intake} · epics labelled {label}"),
-        None => format!("{active} · {cap} · {intake}"),
+    match crate::workflow::epics_checked(description) {
+        Ok(true) => format!("{active} · {cap} · {intake} · epics checked"),
+        Ok(false) => format!("{active} · {cap} · {intake}"),
+        Err(e) => format!("{active} · {cap} · {intake} · epics: {e}"),
     }
 }
 
-/// What a write adds to its answer when sprint work reaches no epic: the write
-/// went through, and the card still needs linking to the goal it serves.
-pub const NO_EPIC: &str = " · serves no epic";
+/// What `unserved` says of a board whose epic checks are off.
+pub const EPICS_OFF: &str = "epic checks are off: no \"Epic label: epic\" line";
+
+/// One finding about planned work, as `unserved` prints it.
+pub fn finding(f: &Finding) -> String {
+    match f {
+        Finding::IsEpic => "an epic is not pulled".to_owned(),
+        Finding::NotLinked => "not linked to an open sprint card".to_owned(),
+        Finding::NoEpic => "serves no epic".to_owned(),
+        Finding::OffGoal(named) => {
+            format!("serves none of the sprint's epics ({})", named.join(", "))
+        }
+    }
+}
+
+/// What a write adds to its answer about planned work: the write went
+/// through, and the card still needs its goal or its sprint link.
+pub fn notes(found: &[Finding]) -> String {
+    found.iter().map(|f| format!(" · {}", finding(f))).collect()
+}
+
+/// What a write adds when the epic check could not finish: the write stands.
+pub fn check_failed(e: impl std::fmt::Display) -> String {
+    format!(" · epic check failed: {e}")
+}
 
 /// Every project the key sees, one line each, with each workspace's labels.
 pub fn projects(workspaces: &[(String, Vec<Project>, Vec<String>)]) -> String {

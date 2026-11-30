@@ -67,6 +67,10 @@ pub struct Relation {
     pub target_task: RelatedTask,
 }
 
+/// One card of a relation. Kaneo's schema lets either side be null, but it
+/// never sends one: a card's relations are deleted with it, and a relation
+/// whose other card the caller cannot see is dropped (contract test
+/// `relations_decode_with_both_cards`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelatedTask {

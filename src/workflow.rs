@@ -3,12 +3,15 @@
 //!
 //! A project states its rules as lines of its description, all optional:
 //! `Work in progress: In Progress`, `Column limit: In Progress holds at most 3
-//! cards` and `New cards go to: To Do`. Without them the server falls back to
-//! what a board's columns already say, so a default Kaneo board works as it is.
+//! cards`, `New cards go to: To Do` and `Epic label: epic`. A rule line starts
+//! a line, after an optional list marker (`- `, `* ` or `+ `), so prose that
+//! quotes one does not state it.
+//! Without them the server falls back to what a board's columns already say,
+//! so a default Kaneo board works as it is.
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 
-use crate::model::{Column, Label, Relation};
+use crate::model::{Column, Label, RelatedTask, Relation};
 
 /// The cap line is `Column limit: <column> holds at most <n> cards`, and the
 /// column it names must be the work-in-progress column: a cap on any other
@@ -22,11 +25,15 @@ const ACTIVE_PHRASE: &str = "Work in progress: ";
 const ACTIVE_FALLBACKS: [&str; 2] = ["doing", "in-progress"];
 /// The line naming the column new cards go to, like `New cards go to: Backlog`.
 const DEFAULT_COLUMN_PHRASE: &str = "New cards go to: ";
-/// The line naming the label that marks an epic, like `Epic label: epic`.
-/// Kaneo has no epics of its own: this line is what turns the epic checks on.
+/// `Epic label: epic` turns the epic checks on. Kaneo has no epics of its own,
+/// and the label is always `epic`, as on the Goals page: a label each board
+/// chose would let an agent silence the checks by naming another one.
 const EPIC_LABEL_PHRASE: &str = "Epic label: ";
+pub const EPIC_LABEL: &str = "epic";
 /// How many subtask levels above a card are searched for its epic.
 pub const EPIC_DEPTH: usize = 4;
+/// What a sprint goal says before the epics it advances.
+const ADVANCES: &str = "advances ";
 pub const SPRINT: &str = "sprint";
 pub const BACKLOG: &str = "backlog";
 pub const OPERATOR_DECISION: &str = "operator-decision";
@@ -115,17 +122,21 @@ pub enum RuleError {
     #[error("nothing to change")]
     EmptyEdit,
     #[error(
-        "{0} states no \"Epic label: <label>\" line, so serves has nothing to check the epic against"
+        "{0} states no \"Epic label: epic\" line, so its epic checks are off and serves has nothing to check"
     )]
     NoEpicLabel(String),
     #[error(
-        "{ticket} is not labelled {label} and sits under no card that is, within {EPIC_DEPTH} levels: name the epic itself"
+        "the epic label is always epic, so the line reads \"Epic label: epic\", not \"Epic label: {0}\""
     )]
-    ServesNoEpic { ticket: String, label: String },
+    EpicLabelFixed(String),
     #[error(
-        "the search above {ticket} stopped at its bound before finding a card labelled {label}: name the epic itself, or a card nearer it"
+        "{0} is neither an open epic nor directly under one: name the epic, or one of its direct subtasks"
     )]
-    EpicSearchCut { ticket: String, label: String },
+    ServesNoEpic(String),
+    #[error(
+        "{0} has more parents than the check reads: name the epic, or one of its direct subtasks"
+    )]
+    EpicSearchCut(String),
     #[error("{goal} already sits under {ticket}, so it cannot be {ticket}'s parent too")]
     GoalUnderCard { goal: String, ticket: String },
 }
@@ -164,11 +175,19 @@ pub fn required<'a>(field: &'static str, value: &'a str) -> Result<&'a str, Rule
     Ok(value)
 }
 
-/// The rest of the line after `phrase`, trimmed of a closing full stop.
+/// The rest of the first line that starts with `phrase`, after an optional
+/// list marker, trimmed of a closing full stop.
 fn stated<'a>(description: &'a str, phrase: &str) -> Option<&'a str> {
-    let rest = &description[description.find(phrase)? + phrase.len()..];
-    let line = rest.lines().next()?.trim().trim_end_matches('.').trim();
-    (!line.is_empty()).then_some(line)
+    let rest = description.lines().find_map(|line| {
+        let line = line.trim_start();
+        ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|marker| line.strip_prefix(marker))
+            .map_or(line, str::trim_start)
+            .strip_prefix(phrase)
+    })?;
+    let value = rest.trim().trim_end_matches('.').trim();
+    (!value.is_empty()).then_some(value)
 }
 
 /// The column and the number a cap line states, or `None` without a cap line.
@@ -242,27 +261,40 @@ pub fn active_column<'a>(
         .find_map(|slug| columns.iter().find(|c| c.slug == *slug)))
 }
 
+/// The open cards on the sprints project that `task_id` has a `related` link
+/// to. Only the other end of each link counts, so a card on the sprints
+/// project does not match itself.
+pub fn open_sprint_links<'a>(
+    relations: &'a [Relation],
+    task_id: &str,
+    sprint_project_id: &str,
+) -> Vec<&'a RelatedTask> {
+    relations
+        .iter()
+        .filter(|r| r.relation_type == "related")
+        .map(|r| {
+            if r.source_task.id == task_id {
+                &r.target_task
+            } else {
+                &r.source_task
+            }
+        })
+        .filter(|other| other.project_id == sprint_project_id && !other.is_completed)
+        .collect()
+}
+
 /// The board rule for a pause: back to Sprint when the card is still linked to
-/// an open sprint card, otherwise to Backlog. Only the other end of each link
-/// counts, so a card on the sprints project does not match itself. Without a
-/// sprints project the rule is always Backlog.
+/// an open sprint card, otherwise to Backlog. Without a sprints project the
+/// rule is always Backlog.
 pub fn pause_destination(
     relations: &[Relation],
     task_id: &str,
     sprint_project_id: Option<&str>,
 ) -> &'static str {
-    let Some(sprint_project_id) = sprint_project_id else {
-        return BACKLOG;
-    };
-    let on_open_sprint = relations.iter().any(|r| {
-        let other = if r.source_task.id == task_id {
-            &r.target_task
-        } else {
-            &r.source_task
-        };
-        r.relation_type == "related" && other.project_id == sprint_project_id && !other.is_completed
-    });
-    if on_open_sprint { SPRINT } else { BACKLOG }
+    match sprint_project_id {
+        Some(sprint) if !open_sprint_links(relations, task_id, sprint).is_empty() => SPRINT,
+        _ => BACKLOG,
+    }
 }
 
 /// The first column, in the board's order, that is neither the
@@ -335,13 +367,43 @@ pub fn default_column(description: &str) -> Option<&str> {
     stated(description, DEFAULT_COLUMN_PHRASE)
 }
 
-/// The label a project says marks an epic, if it states one.
-pub fn epic_label(description: &str) -> Option<&str> {
-    stated(description, EPIC_LABEL_PHRASE)
+/// Whether the project turned the epic checks on. A line naming any label
+/// but `epic` is an error rather than off, so a typo cannot pass unnoticed.
+pub fn epics_checked(description: &str) -> Result<bool, RuleError> {
+    match stated(description, EPIC_LABEL_PHRASE) {
+        None => Ok(false),
+        Some(label) if label.eq_ignore_ascii_case(EPIC_LABEL) => Ok(true),
+        Some(label) => Err(RuleError::EpicLabelFixed(label.to_owned())),
+    }
 }
 
-/// The cards `task_id` is a subtask of: the parents of its `subtask` links.
-pub fn subtask_parents<'a>(relations: &'a [Relation], task_id: &str) -> Vec<&'a str> {
+/// The epics a sprint card's goals name: the tickets after `advances` on
+/// each goal line, in any case, up to the next dash (`—`, `–` or ` - `), as
+/// in `<outcome> — advances HL-12 — done when <check>`. Tickets elsewhere on
+/// the card are not goals.
+pub fn goal_epics(description: &str) -> Vec<Ticket> {
+    description
+        .lines()
+        .filter_map(|line| {
+            // Lowercasing ASCII keeps every byte offset, so `at` indexes `line`.
+            let at = line.to_ascii_lowercase().find(ADVANCES)? + ADVANCES.len();
+            let rest = &line[at..];
+            let end = ["—", "–", " - "]
+                .iter()
+                .filter_map(|dash| rest.find(dash))
+                .min()
+                .unwrap_or(rest.len());
+            Some(&rest[..end])
+        })
+        .flat_map(|named| named.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')))
+        .filter(|word| word.contains('-'))
+        .filter_map(|word| parse_ticket(word).ok())
+        .collect()
+}
+
+/// The cards `task_id` is a subtask of, as its `subtask` links name them,
+/// with whether each is completed.
+pub fn subtask_parents<'a>(relations: &'a [Relation], task_id: &str) -> Vec<&'a RelatedTask> {
     relations
         .iter()
         .filter(|r| {
@@ -349,7 +411,7 @@ pub fn subtask_parents<'a>(relations: &'a [Relation], task_id: &str) -> Vec<&'a 
                 && r.target_task.id == task_id
                 && r.source_task.id != task_id
         })
-        .map(|r| r.source_task.id.as_str())
+        .map(|r| &r.source_task)
         .collect()
 }
 
@@ -508,6 +570,7 @@ pub fn check_description_rules(old: &str, new: &str, columns: &[Column]) -> Resu
             return Err(RuleError::DroppedRule(phrase.trim_end()));
         }
     }
+    epics_checked(new)?;
     let active = active_column(columns, new)?;
     let cap = cap_rule(columns, new, active)?;
     if let Some(intake) = default_column(new) {
@@ -599,7 +662,6 @@ pub fn decision_comment(now: DateTime<Utc>, d: &Decision<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::RelatedTask;
     use chrono::TimeZone;
 
     fn now() -> DateTime<Utc> {
@@ -1207,23 +1269,64 @@ mod tests {
     }
 
     #[test]
-    fn the_epic_label_line_names_the_label_and_is_kept_by_an_edit() {
+    fn the_epic_line_is_a_switch_for_the_fixed_label_and_is_kept_by_an_edit() {
         let old = "Board.\n- Epic label: epic\n- New cards go to: Backlog";
-        assert_eq!(epic_label(old), Some("epic"));
-        assert_eq!(epic_label("- New cards go to: Backlog"), None);
+        assert_eq!(epics_checked(old), Ok(true));
+        assert_eq!(epics_checked("- Epic label: Epic."), Ok(true));
+        assert_eq!(epics_checked("- New cards go to: Backlog"), Ok(false));
+        assert_eq!(
+            epics_checked("- Epic label: goal"),
+            Err(RuleError::EpicLabelFixed("goal".into()))
+        );
         let board = sprint_board();
         assert_eq!(
             check_description_rules(old, "Board.\n- New cards go to: Backlog", &board),
             Err(RuleError::DroppedRule("Epic label:"))
         );
-        assert!(
+        assert_eq!(
             check_description_rules(
                 old,
                 "- Epic label: goal\n- New cards go to: Backlog",
                 &board
-            )
-            .is_ok()
+            ),
+            Err(RuleError::EpicLabelFixed("goal".into()))
         );
+    }
+
+    #[test]
+    fn a_rule_line_counts_only_at_the_start_of_a_line() {
+        let prose = "Write `New cards go to: Doing` to change it.\nEpic label: epic is the switch";
+        assert_eq!(default_column(prose), None);
+        assert_eq!(
+            default_column("- New cards go to: Backlog."),
+            Some("Backlog")
+        );
+        assert_eq!(default_column("  New cards go to: To Do"), Some("To Do"));
+        assert_eq!(default_column("* New cards go to: Sprint"), Some("Sprint"));
+        assert_eq!(default_column("+ New cards go to: Sprint"), Some("Sprint"));
+        // Prose that only starts with the phrase is still a line, as before.
+        assert_eq!(
+            epics_checked(prose),
+            Err(RuleError::EpicLabelFixed("epic is the switch".into()))
+        );
+        assert_eq!(
+            default_column("Intro: New cards go to: Doing\n- New cards go to: Backlog"),
+            Some("Backlog")
+        );
+    }
+
+    #[test]
+    fn goal_epics_are_the_tickets_after_advances_up_to_the_next_dash() {
+        let card = "**Window:** 2026-11-30 → 2026-12-06\n\n**Goals**\n\
+            1. Goals page live — advances HL-1154, dot-12 — done when HL-9 closes\n\
+            2. Faster CI — advances the HL-1044 epic\n\
+            3. No ticket — advances nothing — done when MK-1 ships\n\
+            4. By hand — Advances MK-7 - done when MK-8 ships\n\
+            5. En dash – advances MK-9 – done when MK-10 ships\n\n\
+            **Not this sprint:** HL-77";
+        let named: Vec<String> = goal_epics(card).iter().map(ToString::to_string).collect();
+        assert_eq!(named, ["HL-1154", "DOT-12", "HL-1044", "MK-7", "MK-9"]);
+        assert!(goal_epics("no goals here").is_empty());
     }
 
     #[test]
@@ -1237,7 +1340,11 @@ mod tests {
         let mut own = rel("subtask", "p-web", false);
         own.source_task.id = "me".into();
         let links = [parent, child, related, own];
-        assert_eq!(subtask_parents(&links, "me"), vec!["epic"]);
+        let parents: Vec<&str> = subtask_parents(&links, "me")
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(parents, ["epic"]);
         assert!(subtask_parents(&links, "nobody").is_empty());
     }
 

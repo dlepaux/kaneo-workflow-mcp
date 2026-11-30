@@ -1,19 +1,18 @@
 //! Each tool as one async function: fetch what the rule needs, apply the rule
 //! from `workflow`, write, and render. The MCP layer only maps arguments.
 
-use std::collections::HashSet;
-
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::api::{ApiError, KaneoClient};
+use crate::goals;
 use crate::model::{BoardColumn, Member, Project, Relation, Task};
 use crate::render::{self, Brief, CardList, Slugs};
 use crate::workflow::{self, Decision, RuleError, Ticket};
 
 /// 20 pages of 100 cards. A board past that is a different problem than a
 /// digest can solve, and the bound keeps one call under the key's rate limit.
-const MAX_PAGES: u32 = 20;
+pub(crate) const MAX_PAGES: u32 = 20;
 pub const MAX_RECENT: usize = 20;
 pub const MAX_LIST: u32 = 100;
 
@@ -32,27 +31,30 @@ pub enum OpError {
     },
 }
 
-struct Card {
-    ticket: Ticket,
-    task: Task,
+pub(crate) struct Card {
+    pub(crate) ticket: Ticket,
+    pub(crate) task: Task,
 }
 
 /// Kaneo resolves a ticket across every workspace the key sees; a key per
 /// instance with unique project slugs keeps that unambiguous.
-async fn card(api: &KaneoClient, raw: &str) -> Result<Card, OpError> {
+pub(crate) async fn card(api: &KaneoClient, raw: &str) -> Result<Card, OpError> {
     let ticket = workflow::parse_ticket(raw)?;
     let task = api.task_by_ticket(&ticket.to_string()).await?;
     Ok(Card { ticket, task })
 }
 
-fn workspace_of(task: &Task) -> Result<&str, OpError> {
+pub(crate) fn workspace_of(task: &Task) -> Result<&str, OpError> {
     task.workspace_id
         .as_deref()
         .ok_or_else(|| OpError::NotFound(format!("card {} has no workspace", task.id)))
 }
 
 /// Finds a project by slug in every workspace the key can see.
-async fn project_by_slug(api: &KaneoClient, slug: &str) -> Result<(String, Project), OpError> {
+pub(crate) async fn project_by_slug(
+    api: &KaneoClient,
+    slug: &str,
+) -> Result<(String, Project), OpError> {
     let slug = slug.trim().to_ascii_uppercase();
     for ws in api.workspaces().await? {
         if let Some(p) = api
@@ -98,143 +100,14 @@ pub async fn card_brief(
     }))
 }
 
-/// The most reads one search for an epic makes: a card's labels and its links
-/// cost one read each, the searched card's own included. Past this bound, or
-/// past `EPIC_DEPTH` levels, the answer is `Unknown`, which never warns: a
-/// false warning teaches agents to ignore the true ones.
-const EPIC_READS: usize = 16;
-
-#[derive(Debug, PartialEq, Eq)]
-enum Reach {
-    Epic,
-    NoEpic,
-    Unknown,
-    /// The search met the card that would go under the searched one: linking
-    /// them would close a loop.
-    Below,
-}
-
-/// The parents of `id` not met yet, marked as met.
-fn new_parents(relations: &[Relation], id: &str, seen: &mut HashSet<String>) -> Vec<String> {
-    workflow::subtask_parents(relations, id)
-        .into_iter()
-        .filter(|p| seen.insert((*p).to_owned()))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Whether the card `id`, whose own links are `relations`, carries the epic
-/// label or sits under a card that does, read upward level by level. With a
-/// `child`, the walk goes on past the epic, since the child may sit above the
-/// goal on another path: meeting it answers `Below`. A walk cut short after an
-/// epic was found answers `Epic`, as no loop was seen.
-async fn reaches_epic(
-    api: &KaneoClient,
-    id: &str,
-    relations: &[Relation],
-    label: &str,
-    child: Option<&str>,
-) -> Result<Reach, OpError> {
-    let settled = |found: bool, otherwise: Reach| if found { Reach::Epic } else { otherwise };
-    let mut found = workflow::has_label(&api.task_labels(id).await?, label);
-    if found && child.is_none() {
-        return Ok(Reach::Epic);
-    }
-    let mut seen = HashSet::from([id.to_owned()]);
-    let mut level = new_parents(relations, id, &mut seen);
-    // The card's own labels, and its links the caller read.
-    let mut reads = 2;
-    for _ in 0..workflow::EPIC_DEPTH {
-        let mut above = Vec::new();
-        for parent in &level {
-            if Some(parent.as_str()) == child {
-                return Ok(Reach::Below);
-            }
-            if reads + 2 > EPIC_READS {
-                return Ok(settled(found, Reach::Unknown));
-            }
-            reads += 2;
-            if workflow::has_label(&api.task_labels(parent).await?, label) {
-                if child.is_none() {
-                    return Ok(Reach::Epic);
-                }
-                found = true;
-            }
-            above.extend(new_parents(
-                &api.relations(parent).await?,
-                parent,
-                &mut seen,
-            ));
-        }
-        if above.is_empty() {
-            return Ok(settled(found, Reach::NoEpic));
-        }
-        level = above;
-    }
-    Ok(settled(found, Reach::Unknown))
-}
-
-/// The note a write into Sprint carries when the board names its epic label
-/// and the card reaches no epic. Read before the write, so a failed read
-/// leaves nothing written.
-async fn sprint_note(
-    api: &KaneoClient,
-    task_id: &str,
-    label: Option<&str>,
-) -> Result<&'static str, OpError> {
-    let Some(label) = label else {
-        return Ok("");
-    };
-    let relations = api.relations(task_id).await?;
-    Ok(
-        match reaches_epic(api, task_id, &relations, label, None).await? {
-            Reach::NoEpic => render::NO_EPIC,
-            Reach::Epic | Reach::Unknown | Reach::Below => "",
-        },
-    )
-}
-
-/// The card a `serves` argument names, checked before any write: the board
-/// must state its epic label, and the card must carry it or sit under one
-/// that does, in the same workspace. `child`, the card that will go under it,
-/// must not be above it already.
-async fn served(
-    api: &KaneoClient,
-    raw: &str,
-    workspace: &str,
-    board: &str,
-    description: &str,
-    child: Option<(&Ticket, &str)>,
-) -> Result<Card, OpError> {
-    let label = workflow::epic_label(description)
-        .ok_or_else(|| RuleError::NoEpicLabel(board.to_owned()))?;
-    let goal = card(api, raw).await?;
-    if workspace_of(&goal.task)? != workspace {
-        return Err(RuleError::CrossWorkspace(board.to_owned(), goal.ticket.to_string()).into());
-    }
-    let relations = api.relations(&goal.task.id).await?;
-    let child_id = child.map(|(_, id)| id);
-    let (ticket, label) = (goal.ticket.to_string(), label.to_owned());
-    Err(
-        match reaches_epic(api, &goal.task.id, &relations, &label, child_id).await? {
-            Reach::Epic => return Ok(goal),
-            Reach::NoEpic => RuleError::ServesNoEpic { ticket, label },
-            Reach::Unknown => RuleError::EpicSearchCut { ticket, label },
-            Reach::Below => RuleError::GoalUnderCard {
-                goal: ticket,
-                ticket: child.map(|(t, _)| t.to_string()).unwrap_or_default(),
-            },
-        }
-        .into(),
-    )
-}
-
 pub struct Start<'a> {
     pub ticket: &'a str,
     pub session: &'a str,
     pub plan: &'a str,
-    /// A card the started card serves: an epic, or a card under one.
+    /// A card the started card serves: an epic, or a card directly under one.
     pub serves: Option<&'a str>,
+    /// The project holding the sprint cards, when the boards run sprints.
+    pub sprint_slug: Option<&'a str>,
 }
 
 /// Every check runs before the first write, and every lifecycle write posts
@@ -270,11 +143,13 @@ pub async fn start_card(
             .collect();
         workflow::check_cap(&active.name, cap, &held)?;
     }
-    let goal_link = match s.serves {
+    let mut reads = goals::Reads::default();
+    let goal = match s.serves {
         Some(raw) => {
             let child = Some((&ticket, task.id.as_str()));
-            let goal = served(
+            let goal = goals::served(
                 api,
+                &mut reads,
                 raw,
                 workspace_of(&task)?,
                 &ticket.slug,
@@ -282,17 +157,31 @@ pub async fn start_card(
                 child,
             )
             .await?;
-            subtask_to_write(api, &goal, &ticket, &task.id).await?
+            let link = subtask_to_write(api, &goal, &ticket, &task.id).await?;
+            Some((goal.task.id, link))
         }
         None => None,
     };
-    // Work started from Sprint is planned work, so it should serve a goal.
-    // Work started from anywhere else is unplanned by the board's rule.
-    let note = match (s.serves, task.status == workflow::SPRINT) {
-        (None, true) => sprint_note(api, &task.id, workflow::epic_label(description)).await?,
-        _ => "",
+    let goal_id = goal.as_ref().map(|(id, _)| id.as_str());
+    // Work started from Sprint is planned, so it should serve a sprint goal.
+    // Work started from anywhere else is unplanned by the board's rule, and
+    // only an epic is wrong to start.
+    let note = match (
+        workflow::epics_checked(description),
+        task.status == workflow::SPRINT,
+    ) {
+        (Ok(false), _) => String::new(),
+        (Err(e), _) => render::check_failed(e),
+        // The workspace is read only here: a check never refuses the start.
+        (Ok(true), true) => match workspace_of(&task) {
+            Ok(ws) => {
+                goals::sprint_notes(api, &mut reads, &task.id, goal_id, ws, s.sprint_slug).await
+            }
+            Err(e) => render::check_failed(e),
+        },
+        (Ok(true), false) => goals::epic_note(api, &mut reads, &task.id).await,
     };
-    if let Some(parent) = goal_link {
+    if let Some((_, Some(parent))) = goal {
         api.create_relation(&parent, &task.id, "subtask").await?;
     }
     api.post_comment(&task.id, &workflow::start_comment(now, session, plan))
@@ -604,8 +493,10 @@ pub struct NewCard<'a> {
     pub column: Option<&'a str>,
     pub start: Option<&'a str>,
     pub due: Option<&'a str>,
-    /// A card the new card serves: an epic, or a card under one.
+    /// A card the new card serves: an epic, or a card directly under one.
     pub serves: Option<&'a str>,
+    /// The project holding the sprint cards, when the boards run sprints.
+    pub sprint_slug: Option<&'a str>,
 }
 
 /// Files a card where the board says new cards go, unless told otherwise,
@@ -627,14 +518,16 @@ pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpE
     };
     workflow::check_enter(column, active)?;
     let goal = match c.serves {
-        Some(raw) => Some(served(api, raw, &ws, &project.slug, description, None).await?),
+        Some(raw) => {
+            let mut reads = goals::Reads::default();
+            Some(goals::served(api, &mut reads, raw, &ws, &project.slug, description, None).await?)
+        }
         None => None,
     };
-    // A new card has no links, so filed into Sprint without serves it reaches
-    // no epic, and saying so costs no read.
-    let note = match (&goal, workflow::epic_label(description)) {
-        (None, Some(_)) if column.slug == workflow::SPRINT => render::NO_EPIC,
-        _ => "",
+    let note = if column.slug == workflow::SPRINT {
+        new_card_notes(api, &ws, description, goal.is_some(), c.sprint_slug).await
+    } else {
+        String::new()
     };
     let mut body = json!({
         "title": title,
@@ -660,6 +553,33 @@ pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpE
             })?;
     }
     Ok(format!("{}{note}", render::ok(&ticket)))
+}
+
+/// What filing into Sprint answers. A new card has no links: it is in no
+/// sprint, and without serves it reaches no epic, so the notes cost at most
+/// the read that finds the sprints project.
+async fn new_card_notes(
+    api: &KaneoClient,
+    workspace: &str,
+    description: &str,
+    serves: bool,
+    sprint_slug: Option<&str>,
+) -> String {
+    match workflow::epics_checked(description) {
+        Ok(false) => return String::new(),
+        Err(e) => return render::check_failed(e),
+        Ok(true) => {}
+    }
+    let mut found = Vec::new();
+    match goals::sprint_board(api, workspace, sprint_slug).await {
+        Ok(Some(_)) => found.push(goals::Finding::NotLinked),
+        Ok(None) => {}
+        Err(e) => return render::check_failed(e),
+    }
+    if !serves {
+        found.push(goals::Finding::NoEpic);
+    }
+    render::notes(&found)
 }
 
 /// The relation between two cards of that kind, read from `from`'s side:
@@ -691,12 +611,15 @@ async fn pair(api: &KaneoClient, a: &str, b: &str) -> Result<(Card, Card), OpErr
 }
 
 /// `ticket blocks other`, `ticket is the parent of other` (subtask), or
-/// `related`. An existing link answers its id without a second write.
+/// `related`. An existing link answers its id without a second write. A new
+/// `related` link to an open sprint card puts the other card in the sprint,
+/// so it is checked as planned work.
 pub async fn link(
     api: &KaneoClient,
     ticket: &str,
     kind: &str,
     other: &str,
+    sprint_slug: Option<&str>,
 ) -> Result<String, OpError> {
     let kind = workflow::relation_kind(kind)?;
     let (from, to) = pair(api, ticket, other).await?;
@@ -717,7 +640,41 @@ pub async fn link(
     }
     api.create_relation(&from.task.id, &to.task.id, kind)
         .await?;
-    Ok(answer)
+    let note = match (kind, sprint_slug) {
+        ("related", Some(slug)) => joined_note(api, &from, &to, slug).await,
+        _ => String::new(),
+    };
+    Ok(format!("{answer}{note}"))
+}
+
+/// The notes for a card just linked to a sprint card, read after the link so
+/// the check sees it. Neither side on the sprints project, a closed sprint
+/// card, or the card's board without the epic line, means no check.
+async fn joined_note(api: &KaneoClient, a: &Card, b: &Card, sprint_slug: &str) -> String {
+    let checked = async {
+        let workspace = workspace_of(&a.task)?;
+        let Some(sprint) = goals::sprint_board(api, workspace, Some(sprint_slug)).await? else {
+            return Ok(String::new());
+        };
+        let on_sprint = |c: &Card| c.task.project_id == sprint.id;
+        let (card, sprint_card) = match (on_sprint(a), on_sprint(b)) {
+            (true, false) => (b, a),
+            (false, true) => (a, b),
+            _ => return Ok(String::new()),
+        };
+        // A link to a past sprint records history, not planned work.
+        if goals::closed(api, &sprint_card.task).await? {
+            return Ok(String::new());
+        }
+        let project = api.project(&card.task.project_id).await?;
+        if !workflow::epics_checked(project.description.as_deref().unwrap_or(""))? {
+            return Ok(String::new());
+        }
+        let mut reads = goals::Reads::default();
+        let found = goals::findings(api, &mut reads, &card.task.id, None, Some(&sprint)).await?;
+        Ok::<_, OpError>(render::notes(&found))
+    };
+    checked.await.unwrap_or_else(render::check_failed)
 }
 
 pub async fn unlink(
@@ -946,6 +903,7 @@ pub async fn move_card(
     raw: &str,
     column: &str,
     project: Option<&str>,
+    sprint_slug: Option<&str>,
 ) -> Result<String, OpError> {
     let wanted = workflow::required("column", column)?;
     let Card { ticket, task } = card(api, raw).await?;
@@ -960,7 +918,7 @@ pub async fn move_card(
     let Some(slug) = elsewhere else {
         let to = workflow::resolve_column(&here_columns, wanted)?;
         workflow::check_enter(to, here_active)?;
-        let note = into_sprint_note(api, &task, to, here.description.as_deref()).await?;
+        let note = into_sprint_note(api, &task, to, here.description.as_deref(), sprint_slug).await;
         if to.slug != task.status {
             api.set_status(&task.id, &to.slug).await?;
         }
@@ -977,10 +935,10 @@ pub async fn move_card(
     let to = workflow::resolve_column(&columns, wanted)?;
     let active = workflow::active_column(&columns, dest.description.as_deref().unwrap_or(""))?;
     workflow::check_enter(to, active)?;
-    let note = into_sprint_note(api, &task, to, dest.description.as_deref()).await?;
+    let note = into_sprint_note(api, &task, to, dest.description.as_deref(), sprint_slug).await;
     let moved = api.move_task(&task.id, &dest.id, &to.slug).await?;
     let mut out = render::moved(&ticket_of(&dest.slug, moved.number, &moved.id), &to.slug);
-    out.push_str(note);
+    out.push_str(&note);
     // Kaneo unassigns a card whose assignee cannot reach the new project.
     if task.user_id.is_some() && moved.user_id.is_none() {
         out.push_str(" · unassigned");
@@ -988,18 +946,29 @@ pub async fn move_card(
     Ok(out)
 }
 
-/// A card pulled into Sprint is planned work, so it should serve a goal: the
-/// note when the destination board names its epic label and none is found.
+/// A card pulled into Sprint is planned work, so it should serve a goal of
+/// the sprint: the notes when the destination board turned the checks on.
 async fn into_sprint_note(
     api: &KaneoClient,
     task: &Task,
     to: &crate::model::Column,
     description: Option<&str>,
-) -> Result<&'static str, OpError> {
+    sprint_slug: Option<&str>,
+) -> String {
     if to.slug != workflow::SPRINT {
-        return Ok("");
+        return String::new();
     }
-    sprint_note(api, &task.id, description.and_then(workflow::epic_label)).await
+    match workflow::epics_checked(description.unwrap_or("")) {
+        Ok(false) => String::new(),
+        Err(e) => render::check_failed(e),
+        Ok(true) => match workspace_of(task) {
+            Ok(ws) => {
+                let mut reads = goals::Reads::default();
+                goals::sprint_notes(api, &mut reads, &task.id, None, ws, sprint_slug).await
+            }
+            Err(e) => render::check_failed(e),
+        },
+    }
 }
 
 /// The comment, checked to belong to the card, so an id from one card's

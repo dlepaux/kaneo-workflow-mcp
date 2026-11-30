@@ -2,6 +2,7 @@
 //! card workflow and enforce its rules, with compact text results.
 
 pub mod api;
+pub mod goals;
 pub mod model;
 pub mod ops;
 pub mod render;

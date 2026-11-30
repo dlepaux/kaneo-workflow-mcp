@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 
-use kaneo_workflow_mcp::{api::KaneoClient, server::KaneoServer};
+use kaneo_workflow_mcp::{api::KaneoClient, goals, server::KaneoServer};
 use rmcp::{ServiceExt, transport::stdio};
 
 fn env(name: &str) -> Result<String, String> {
@@ -25,6 +25,11 @@ const HELP: &str = concat!(
     "  KANEO_API_KEY         an API key of that instance (required)\n",
     "  KANEO_SPRINT_PROJECT  slug of the project holding sprint cards (optional)\n",
     "\n",
+    "Commands:\n",
+    "  unserved <SLUG>...  print the Sprint and in-progress cards of those boards that\n",
+    "                      break the goal model, one `<ticket>\\t<problem>` line each;\n",
+    "                      needs KANEO_SPRINT_PROJECT\n",
+    "\n",
     "Options:\n",
     "  -V, --version  print the version\n",
     "  -h, --help     print this help\n",
@@ -42,6 +47,10 @@ async fn main() -> ExitCode {
             print!("{HELP}");
             return ExitCode::SUCCESS;
         }
+        Some("unserved") => {
+            let boards: Vec<String> = std::env::args().skip(2).collect();
+            return report(unserved(&boards).await);
+        }
         Some(other) => {
             eprintln!(
                 "{}: unknown argument {other:?}; see --help",
@@ -51,7 +60,11 @@ async fn main() -> ExitCode {
         }
         None => {}
     }
-    match run().await {
+    report(run().await)
+}
+
+fn report(outcome: Result<(), String>) -> ExitCode {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // stdout carries the protocol; diagnostics go to stderr only.
@@ -61,9 +74,25 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The hook's check: the same walk and bounds as the tools, run once.
+async fn unserved(boards: &[String]) -> Result<(), String> {
+    if boards.is_empty() {
+        return Err("unserved needs at least one board slug".to_owned());
+    }
+    let api = KaneoClient::new(&env("KANEO_API_URL")?, env("KANEO_API_KEY")?)
+        .map_err(|e| e.to_string())?;
+    let sprint = env("KANEO_SPRINT_PROJECT")?;
+    let lines = goals::unserved(&api, sprint.trim(), boards)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !lines.is_empty() {
+        println!("{lines}");
+    }
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
-    let url = env("KANEO_API_URL")?;
-    let key = env("KANEO_API_KEY")?;
+    let (url, key) = (env("KANEO_API_URL")?, env("KANEO_API_KEY")?);
     let sprint = std::env::var("KANEO_SPRINT_PROJECT")
         .ok()
         .map(|s| s.trim().to_owned())

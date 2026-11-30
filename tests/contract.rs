@@ -132,3 +132,18 @@ async fn the_fields_an_edit_sends_back_decode() {
     let relations = api.relations(&task.id).await.unwrap();
     assert!(relations.iter().all(|r| !r.id.is_empty()));
 }
+
+#[tokio::test]
+#[ignore = "needs a live Kaneo"]
+async fn relations_decode_with_both_cards() {
+    // Kaneo deletes a card's relations with it (task_relation's foreign keys
+    // cascade) and drops a relation whose other card the caller cannot see
+    // (get-task-relations, usekaneo/kaneo f739802), so neither side is ever
+    // null, though its schema allows it. The model requires both: a null
+    // would fail this decode.
+    let (api, ticket) = live();
+    let task = api.task_by_ticket(&ticket).await.unwrap();
+    for r in api.relations(&task.id).await.unwrap() {
+        assert!(r.source_task.id == task.id || r.target_task.id == task.id);
+    }
+}
