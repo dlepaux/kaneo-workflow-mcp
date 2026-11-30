@@ -5,7 +5,11 @@ all-features = false
 
 [advisories]
 # Every advisory fails the build; a waiver goes here with its reason and an expiry card.
-ignore = []
+ignore = [
+    # chrono is unmaintained, every version. rmcp depends on it too, so dropping it
+    # here clears nothing until rmcp does: DOT-179 lifts this waiver.
+    { id = "RUSTSEC-2026-0543", reason = "rmcp still depends on chrono; DOT-179" },
+]
 
 [licenses]
 # Permissive licences only: the binary is MIT and ships its dependencies inside it.
