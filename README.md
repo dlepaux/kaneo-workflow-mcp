@@ -89,6 +89,7 @@ columns and, if they are there, from lines in the project description:
 | `Work in progress: <column>` | The column `start_card` moves cards into, and that plain moves cannot enter or leave. | The column with slug `doing`, else `in-progress` (Kaneo's default *In Progress*). If there is neither, `start_card` refuses. |
 | `Column limit: <column> holds at most <n> cards` | The work-in-progress cap. The column must be the work-in-progress column, and `1 card` reads too. A line that does not parse, or that caps another column, is an error, never a silent "no cap". | No cap. |
 | `New cards go to: <column>` | Where `file_card` puts a card when no column is given. | The first column that is neither the work-in-progress column nor the final one. |
+| `Epic label: <label>` | Kaneo has no epics, so this label marks them. A card serves an epic when it carries the label or sits under a card that does, through `subtask` links, within four levels. Work started from Sprint, moved into Sprint (or moved there again), or filed into Sprint without `serves`, that serves no epic gets ` · serves no epic` on its answer. The write still happens: it is a warning, and a search cut short by its bound stays silent. `serves` on `file_card` and `start_card` needs this line, and refuses a goal that does not reach an epic, or that its search finds sitting under the card itself (the search is bounded, so a loop past the bound goes unseen). | No epic checks, and no warning. |
 
 Columns are matched by slug or by name, ignoring case and punctuation: `To Do`, `to-do`
 and `todo` all match. The final column is the one Kaneo marks final, and only
@@ -129,7 +130,7 @@ Provenance: who decided
 | Tool | What it does |
 | --- | --- |
 | `card_brief` | Header (with the start and due dates), labels, relations, every DECISION comment, the newest comments and the description, in one call. |
-| `start_card` | Refuses at the cap, otherwise posts START and moves the card to the work-in-progress column. A card already there is being taken over, so the cap does not apply. |
+| `start_card` | Refuses at the cap, otherwise posts START and moves the card to the work-in-progress column. A card already there is being taken over, so the cap does not apply. `serves` names the goal (an epic, or a card under one) and links it as the card's parent first. |
 | `pause_card` | Posts PAUSE and moves a card in progress out, as described above. `needs_decision` also adds the workspace label `operator-decision`. |
 | `close_card` | Requires evidence, posts DONE and moves the card to the final column. |
 | `decide` | Posts a DECISION comment. Provenance is required. |
@@ -137,7 +138,7 @@ Provenance: who decided
 | `comment` | Posts a plain comment. Text starting with START, PAUSE, DONE or DECISION is refused. |
 | `find` | Searches cards, one line per card with its labels. A full ticket ranks first. |
 | `label`, `unlabel` | Attaches a workspace label by name, or removes a card's copy of it. |
-| `file_card` | Files a card in the intake column unless given another column. Never into the work-in-progress or the final column. Answers the new ticket. |
+| `file_card` | Files a card in the intake column unless given another column. Never into the work-in-progress or the final column. Answers the new ticket. `serves` is checked before the card is filed and linked as its parent after. |
 | `link`, `unlink` | `blocks`, `subtask` (the ticket is the parent) or `related`, between two cards anywhere in the workspace. Linking twice is a no-op. |
 | `edit_card` | Any subset of title, description, priority, start and due dates, and assignee. Dates and assignee take `none` to clear. |
 | `move_card` | Moves a card to any other column of its project, or to a column of another project, and answers the card's new ticket. |
@@ -149,7 +150,9 @@ Provenance: who decided
 | `projects` | Every project the key can see, by workspace, with the workspace's label names. |
 
 Writes to a card answer `ok <ticket>`, plus `→ <column>` when the card moved, and
-`· unassigned` when a move to another project dropped the assignee. Writes to a comment
+`· unassigned` when a move to another project dropped the assignee. `start_card`,
+`move_card` and `file_card` add `· serves no epic` when the board states an epic label
+and planned work reaches no epic. Writes to a comment
 answer `ok <comment id>`. `link` and `unlink` answer `ok <ticket> <kind> <ticket>`, and
 `edit_project_description` answers `ok <project id> · <rules>`. Errors come back as tool
 errors that the agent can read.

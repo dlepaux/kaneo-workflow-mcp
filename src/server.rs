@@ -8,7 +8,7 @@ use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::api::KaneoClient;
-use crate::ops::{self, CardEdit, ListQuery, NewCard, OpError, Pause};
+use crate::ops::{self, CardEdit, ListQuery, NewCard, OpError, Pause, Start};
 use crate::workflow::Decision;
 
 const DEFAULT_RECENT: usize = 5;
@@ -65,6 +65,10 @@ pub struct StartArgs {
     pub session: String,
     /// One or two sentences: what this session will do.
     pub plan: String,
+    /// The goal this card serves, like ABC-3: an epic, or a card under one.
+    /// Links it as the card's parent in the same call. Needs the board's
+    /// "Epic label:" line.
+    pub serves: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -148,6 +152,10 @@ pub struct FileArgs {
     pub start: Option<String>,
     /// 2026-11-01, or an RFC 3339 time.
     pub due: Option<String>,
+    /// The goal this card serves, like ABC-3: an epic, or a card under one.
+    /// Links it as the new card's parent in the same call. Needs the board's
+    /// "Epic label:" line.
+    pub serves: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -245,10 +253,16 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "Start a card: refuses when the work-in-progress column is at the project's cap, otherwise posts START and moves the card there."
+        description = "Start a card: refuses when the work-in-progress column is at the project's cap, otherwise posts START and moves the card there. On a board with an \"Epic label:\" line, a card started from Sprint that reaches no epic answers with \"· serves no epic\". Pass serves to link the goal in the same call; after that answer the card is started, so link the goal with link (subtask, the goal as parent), not a second start_card."
     )]
     async fn start_card(&self, Parameters(a): Parameters<StartArgs>) -> CallToolResult {
-        result(ops::start_card(&self.api, now(), &a.ticket, &a.session, &a.plan).await)
+        let start = Start {
+            ticket: &a.ticket,
+            session: &a.session,
+            plan: &a.plan,
+            serves: a.serves.as_deref(),
+        };
+        result(ops::start_card(&self.api, now(), &start).await)
     }
 
     #[tool(
@@ -317,7 +331,7 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "File a new card in a project, in the column its description names for new cards unless told otherwise. Answers the new ticket."
+        description = "File a new card in a project, in the column its description names for new cards unless told otherwise. Answers the new ticket. On a board with an \"Epic label:\" line, a card filed into Sprint without serves answers with \"· serves no epic\"."
     )]
     async fn file_card(&self, Parameters(a): Parameters<FileArgs>) -> CallToolResult {
         let card = NewCard {
@@ -328,6 +342,7 @@ impl KaneoServer {
             column: a.column.as_deref(),
             start: a.start.as_deref(),
             due: a.due.as_deref(),
+            serves: a.serves.as_deref(),
         };
         result(ops::file_card(&self.api, &card).await)
     }
@@ -360,7 +375,7 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "Move a card to another column of its project, or to another project. The work-in-progress and the final column go through start_card, pause_card and close_card."
+        description = "Move a card to another column of its project, or to another project. The work-in-progress and the final column go through start_card, pause_card and close_card. On a board with an \"Epic label:\" line, a card moved into Sprint that reaches no epic answers with \"· serves no epic\": link its goal with link (subtask, the goal as parent)."
     )]
     async fn move_card(&self, Parameters(a): Parameters<MoveArgs>) -> CallToolResult {
         result(ops::move_card(&self.api, &a.ticket, &a.column, a.project.as_deref()).await)

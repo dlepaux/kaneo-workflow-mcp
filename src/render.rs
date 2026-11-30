@@ -363,8 +363,16 @@ pub fn project_rules(description: &str, columns: &[Column]) -> String {
         .map_or("no intake column stated".to_owned(), |c| {
             format!("new cards go to {c}")
         });
-    format!("{active} · {cap} · {intake}")
+    // Only a board that turned the epic checks on says so: the line is optional.
+    match crate::workflow::epic_label(description) {
+        Some(label) => format!("{active} · {cap} · {intake} · epics labelled {label}"),
+        None => format!("{active} · {cap} · {intake}"),
+    }
 }
+
+/// What a write adds to its answer when sprint work reaches no epic: the write
+/// went through, and the card still needs linking to the goal it serves.
+pub const NO_EPIC: &str = " · serves no epic";
 
 /// Every project the key sees, one line each, with each workspace's labels.
 pub fn projects(workspaces: &[(String, Vec<Project>, Vec<String>)]) -> String {
@@ -453,6 +461,7 @@ mod tests {
             id: "l".into(),
             name: "Dev".into(),
             task_id: Some("t58".into()),
+            deletion_started_at: None,
         }];
         let slugs: Slugs = [("p-web", "WEB"), ("p-spr", "SPR")]
             .into_iter()

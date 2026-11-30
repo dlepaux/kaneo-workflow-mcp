@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use kaneo_workflow_mcp::api::KaneoClient;
-use kaneo_workflow_mcp::ops::{self, CardEdit, ListQuery, NewCard, Pause};
+use kaneo_workflow_mcp::ops::{self, CardEdit, ListQuery, NewCard, Pause, Start};
 use kaneo_workflow_mcp::workflow::Decision;
 use serde_json::{Value, json};
 use wiremock::matchers::{body_json, header, method, path, path_regex, query_param};
@@ -15,6 +15,15 @@ const WS: &str = "ws1";
 
 fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 27, 10, 5, 0).unwrap()
+}
+
+fn start<'a>(ticket: &'a str, session: &'a str, plan: &'a str) -> Start<'a> {
+    Start {
+        ticket,
+        session,
+        plan,
+        serves: None,
+    }
 }
 
 fn client(server: &MockServer) -> KaneoClient {
@@ -211,7 +220,7 @@ async fn start_card_refuses_at_the_cap_and_writes_nothing() {
     .await;
     accept_writes(&server).await;
 
-    let err = ops::start_card(&client(&server), now(), "WEB-58", "agent-1", "plan")
+    let err = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
         .await
         .unwrap_err();
     assert_eq!(
@@ -228,9 +237,13 @@ async fn start_card_under_the_cap_posts_start_then_moves() {
     board_with_doing(&server, vec![task("t1", 1, "doing")]).await;
     accept_writes(&server).await;
 
-    let out = ops::start_card(&client(&server), now(), "WEB-58", "agent-1", "build it")
-        .await
-        .unwrap();
+    let out = ops::start_card(
+        &client(&server),
+        now(),
+        &start("WEB-58", "agent-1", "build it"),
+    )
+    .await
+    .unwrap();
     assert_eq!(out, "ok WEB-58 → doing");
     assert_eq!(
         write_requests(&server).await,
@@ -266,16 +279,20 @@ async fn start_card_takeover_is_allowed_even_over_the_cap() {
     .await;
     accept_writes(&server).await;
 
-    let out = ops::start_card(&client(&server), now(), "WEB-58", "agent-1", "take over")
-        .await
-        .unwrap();
+    let out = ops::start_card(
+        &client(&server),
+        now(),
+        &start("WEB-58", "agent-1", "take over"),
+    )
+    .await
+    .unwrap();
     assert_eq!(out, "ok WEB-58 → doing");
 }
 
 #[tokio::test]
 async fn start_card_rejects_a_blank_plan_before_any_request() {
     let server = MockServer::start().await;
-    let err = ops::start_card(&client(&server), now(), "WEB-58", "agent-1", "  ")
+    let err = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "  "))
         .await
         .unwrap_err();
     assert_eq!(err.to_string(), "plan is required and cannot be blank");
@@ -849,6 +866,7 @@ async fn file_card_uses_the_stated_intake_column_and_answers_the_ticket() {
         column: None,
         start: Some("2026-10-27"),
         due: Some("2026-11-01T23:59:00+01:00"),
+        serves: None,
     };
     let out = ops::file_card(&client(&server), &card).await.unwrap();
     assert_eq!(out, "ok WEB-66");
@@ -882,6 +900,7 @@ async fn file_card_matches_a_column_named_with_spaces() {
         column: None,
         start: None,
         due: None,
+        serves: None,
     };
     ops::file_card(&client(&server), &card).await.unwrap();
     assert_eq!(
@@ -904,6 +923,7 @@ async fn file_card_refuses_doing_the_final_column_and_a_missing_intake() {
         column,
         start: None,
         due: None,
+        serves: None,
     };
     let api = client(&server);
     let doing = ops::file_card(&api, &card("WEB", Some("Doing"))).await;
@@ -967,6 +987,7 @@ async fn file_card_on_a_default_board_goes_to_its_first_open_column() {
         column,
         start: None,
         due: None,
+        serves: None,
     };
     let api = client(&server);
     ops::file_card(&api, &card(None)).await.unwrap();
@@ -1020,7 +1041,7 @@ async fn start_and_pause_on_a_default_board_use_in_progress_and_to_do() {
         .await;
     let api = client(&server);
     assert_eq!(
-        ops::start_card(&api, now(), "APP-9", "agent-1", "build it")
+        ops::start_card(&api, now(), &start("APP-9", "agent-1", "build it"))
             .await
             .unwrap(),
         "ok APP-9 → in-progress"
@@ -1071,7 +1092,7 @@ async fn start_card_refuses_a_board_without_a_work_in_progress_column() {
     )
     .await;
     accept_writes(&server).await;
-    let err = ops::start_card(&client(&server), now(), "WEB-58", "agent-1", "plan")
+    let err = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
         .await
         .unwrap_err();
     assert!(
@@ -1968,7 +1989,7 @@ async fn a_stated_work_in_progress_column_wins_over_a_doing_column() {
     accept_writes(&server).await;
     let api = client(&server);
     assert_eq!(
-        ops::start_card(&api, now(), "WEB-58", "agent-1", "plan")
+        ops::start_card(&api, now(), &start("WEB-58", "agent-1", "plan"))
             .await
             .unwrap_err()
             .to_string(),
@@ -2106,4 +2127,540 @@ async fn edit_project_description_cannot_loosen_the_rules() {
         lowered,
         "ok p-web · work in progress in doing · cap 1 · no intake column stated"
     );
+}
+
+/// A sprint board that names its epic label, with Doing empty.
+async fn epic_board(server: &MockServer) {
+    sprint_columns(server).await;
+    get(
+        server,
+        "/api/project/p-web",
+        json!({"id": "p-web", "name": "Web", "slug": "WEB",
+               "description": "- Column limit: Doing holds at most 2 cards\n- Epic label: epic"}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/task/tasks/p-web"))
+        .and(query_param("status", "doing"))
+        .respond_with(ok_json(json!({
+            "data": {"id": "p-web", "columns": [
+                {"id": "doing", "slug": "doing", "name": "Doing", "isFinal": false, "tasks": []}
+            ], "archivedTasks": [], "plannedTasks": []},
+            "pagination": {"total": 0, "page": 1, "pageSize": 100, "totalPages": 1}
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn labels(server: &MockServer, id: &str, names: &[&str]) {
+    let rows: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"id": format!("l-{n}"), "name": n, "taskId": id, "workspaceId": WS}))
+        .collect();
+    get(server, &format!("/api/label/task/{id}"), Value::Array(rows)).await;
+}
+
+async fn links(server: &MockServer, id: &str, relations: Vec<Value>) {
+    get(
+        server,
+        &format!("/api/task-relation/{id}"),
+        Value::Array(relations),
+    )
+    .await;
+}
+
+fn subtask(parent: &str, child: &str) -> Value {
+    relation("subtask", (parent, "p-web", 3), (child, "p-web", 58))
+}
+
+/// WEB-58 under a chain of `depth` unlabelled parents, a1 nearest. Each card's
+/// links carry both its parent and its child, as Kaneo sends them.
+async fn chain(server: &MockServer, depth: usize) {
+    let id = |n: usize| {
+        if n == 0 {
+            "t58".to_owned()
+        } else {
+            format!("a{n}")
+        }
+    };
+    for n in 0..=depth {
+        let mut rels = Vec::new();
+        if n < depth {
+            rels.push(subtask(&id(n + 1), &id(n)));
+        }
+        if n > 0 {
+            rels.push(subtask(&id(n), &id(n - 1)));
+        }
+        links(server, &id(n), rels).await;
+        labels(server, &id(n), &["Dev"]).await;
+    }
+}
+
+fn start_and_move() -> Vec<(String, String, Value)> {
+    vec![
+        (
+            "POST".into(),
+            "/api/comment/t58".into(),
+            json!({"content": "START 2026-10-27 10:05Z — agent-1 — plan"}),
+        ),
+        (
+            "PUT".into(),
+            "/api/task/status/t58".into(),
+            json!({"status": "doing"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn start_card_from_sprint_warns_when_the_card_serves_no_epic() {
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    links(&server, "t58", vec![]).await;
+    labels(&server, "t58", &[]).await;
+    accept_writes(&server).await;
+    let out = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → doing · serves no epic");
+    assert_eq!(write_requests(&server).await, start_and_move());
+}
+
+#[tokio::test]
+async fn start_card_finds_an_epic_two_levels_up_and_does_not_warn() {
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    links(&server, "t58", vec![subtask("t3", "t58")]).await;
+    links(
+        &server,
+        "t3",
+        vec![subtask("t1", "t3"), subtask("t3", "t58")],
+    )
+    .await;
+    labels(&server, "t58", &[]).await;
+    labels(&server, "t3", &["Dev"]).await;
+    labels(&server, "t1", &["Epic"]).await;
+    accept_writes(&server).await;
+    let out = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → doing");
+    assert_eq!(write_requests(&server).await, start_and_move());
+}
+
+#[tokio::test]
+async fn the_epic_search_warns_within_four_levels_and_stays_silent_past_them() {
+    // Four levels searched to the top with no epic is a sure answer; a fifth
+    // level unread is not, and an unsure answer never warns.
+    for (depth, want) in [
+        (4, "ok WEB-58 → doing · serves no epic"),
+        (5, "ok WEB-58 → doing"),
+    ] {
+        let server = MockServer::start().await;
+        card58(&server, "sprint").await;
+        epic_board(&server).await;
+        chain(&server, depth).await;
+        accept_writes(&server).await;
+        let out = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
+            .await
+            .unwrap();
+        assert_eq!(out, want, "depth {depth}");
+    }
+}
+
+#[tokio::test]
+async fn start_card_outside_sprint_is_unplanned_and_reads_no_links() {
+    // No relation or label route is mounted, so any read would fail the call.
+    let server = MockServer::start().await;
+    card58(&server, "backlog").await;
+    epic_board(&server).await;
+    accept_writes(&server).await;
+    let out = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → doing");
+}
+
+/// WEB-3, an epic in WEB's workspace with no links of its own.
+async fn epic3(server: &MockServer) {
+    card(server, "WEB-3", "t3", "p-web", WS).await;
+    labels(server, "t3", &["epic"]).await;
+    links(server, "t3", vec![]).await;
+}
+
+fn serving<'a>(goal: &'a str) -> Start<'a> {
+    Start {
+        serves: Some(goal),
+        ..start("WEB-58", "agent-1", "plan")
+    }
+}
+
+#[tokio::test]
+async fn start_card_with_serves_links_the_goal_before_the_start() {
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    epic3(&server).await;
+    links(&server, "t58", vec![]).await;
+    accept_relation_writes(&server).await;
+    accept_writes(&server).await;
+    let out = ops::start_card(&client(&server), now(), &serving("web-3"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → doing");
+    let mut want = vec![(
+        "POST".into(),
+        "/api/task-relation".into(),
+        json!({"sourceTaskId": "t3", "targetTaskId": "t58", "relationType": "subtask"}),
+    )];
+    want.extend(start_and_move());
+    assert_eq!(write_requests(&server).await, want);
+}
+
+#[tokio::test]
+async fn start_card_with_serves_writes_an_existing_link_once() {
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    epic3(&server).await;
+    links(&server, "t58", vec![subtask("t3", "t58")]).await;
+    accept_writes(&server).await;
+    let out = ops::start_card(&client(&server), now(), &serving("WEB-3"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → doing");
+    assert_eq!(write_requests(&server).await, start_and_move());
+}
+
+#[tokio::test]
+async fn start_card_with_serves_refuses_before_any_write() {
+    // The reverse link, a goal under no epic, and a board with no epic line.
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    epic3(&server).await;
+    links(&server, "t58", vec![subtask("t58", "t3")]).await;
+    accept_writes(&server).await;
+    let err = ops::start_card(&client(&server), now(), &serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "WEB-58 already has a subtask link to WEB-3; unlink it first"
+    );
+    assert!(write_requests(&server).await.is_empty());
+
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    card(&server, "WEB-3", "t3", "p-web", WS).await;
+    labels(&server, "t3", &["Dev"]).await;
+    links(&server, "t3", vec![]).await;
+    accept_writes(&server).await;
+    let err = ops::start_card(&client(&server), now(), &serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "WEB-3 is not labelled epic and sits under no card that is, within 4 levels: name the epic itself"
+    );
+    assert!(write_requests(&server).await.is_empty());
+
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    board_with_doing(&server, vec![]).await;
+    accept_writes(&server).await;
+    let err = ops::start_card(&client(&server), now(), &serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "WEB states no \"Epic label: <label>\" line, so serves has nothing to check the epic against"
+    );
+    assert!(write_requests(&server).await.is_empty());
+}
+
+async fn epic_intake_board(server: &MockServer) {
+    workspaces(server, &[WS]).await;
+    Mock::given(method("GET"))
+        .and(path("/api/project"))
+        .and(query_param("workspaceId", WS))
+        .respond_with(ok_json(json!([
+            {"id": "p-web", "name": "Web", "slug": "WEB",
+             "description": "- New cards go to: Backlog\n- Epic label: epic"}
+        ])))
+        .mount(server)
+        .await;
+    sprint_columns(server).await;
+}
+
+fn new_card_serving(goal: &str) -> NewCard<'_> {
+    NewCard {
+        project: "WEB",
+        title: "Child",
+        description: None,
+        priority: None,
+        column: None,
+        start: None,
+        due: None,
+        serves: Some(goal),
+    }
+}
+
+#[tokio::test]
+async fn file_card_with_serves_files_then_links_under_the_goal() {
+    let server = MockServer::start().await;
+    epic_intake_board(&server).await;
+    epic3(&server).await;
+    accept_create(&server, "p-web").await;
+    accept_relation_writes(&server).await;
+    let out = ops::file_card(&client(&server), &new_card_serving("WEB-3"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-66");
+    let writes = write_requests(&server).await;
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].1, "/api/task/p-web");
+    assert_eq!(
+        writes[1],
+        (
+            "POST".into(),
+            "/api/task-relation".into(),
+            json!({"sourceTaskId": "t3", "targetTaskId": "t-new", "relationType": "subtask"})
+        )
+    );
+}
+
+#[tokio::test]
+async fn file_card_says_the_card_exists_when_its_link_fails() {
+    let server = MockServer::start().await;
+    epic_intake_board(&server).await;
+    epic3(&server).await;
+    accept_create(&server, "p-web").await;
+    Mock::given(method("POST"))
+        .and(path("/api/task-relation"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})))
+        .mount(&server)
+        .await;
+    let err = ops::file_card(&client(&server), &new_card_serving("WEB-3"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "/api/task-relation: HTTP 500: boom (already applied: filed WEB-66)"
+    );
+}
+
+#[tokio::test]
+async fn file_card_refuses_a_goal_under_no_epic_before_creating() {
+    let server = MockServer::start().await;
+    epic_intake_board(&server).await;
+    card(&server, "WEB-3", "t3", "p-web", WS).await;
+    labels(&server, "t3", &[]).await;
+    links(&server, "t3", vec![]).await;
+    accept_create(&server, "p-web").await;
+    let err = ops::file_card(&client(&server), &new_card_serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "WEB-3 is not labelled epic and sits under no card that is, within 4 levels: name the epic itself"
+    );
+    assert!(write_requests(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn move_card_into_sprint_warns_when_the_card_serves_no_epic() {
+    let server = MockServer::start().await;
+    card58(&server, "backlog").await;
+    sprint_columns(&server).await;
+    get(
+        &server,
+        "/api/project/p-web",
+        json!({"id": "p-web", "name": "Web", "slug": "WEB", "description": "- Epic label: epic"}),
+    )
+    .await;
+    links(&server, "t58", vec![]).await;
+    labels(&server, "t58", &[]).await;
+    accept_writes(&server).await;
+    let api = client(&server);
+    let out = ops::move_card(&api, "WEB-58", "Sprint", None)
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → sprint · serves no epic");
+    assert_eq!(
+        write_requests(&server).await,
+        vec![(
+            "PUT".into(),
+            "/api/task/status/t58".into(),
+            json!({"status": "sprint"})
+        )]
+    );
+    // Into any other column the card is not planned work, so nothing is read.
+    let out = ops::move_card(&api, "WEB-58", "Backlog", None)
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → backlog");
+}
+
+#[tokio::test]
+async fn project_info_names_the_epic_label() {
+    let server = MockServer::start().await;
+    epic_intake_board(&server).await;
+    let out = ops::project_info(&client(&server), "WEB").await.unwrap();
+    assert!(
+        out.contains("new cards go to Backlog · epics labelled epic\n"),
+        "{out}"
+    );
+}
+
+/// `id` directly under `n` unlabelled cards p1..pn that have no links above.
+async fn flat_parents(server: &MockServer, id: &str, n: usize) {
+    let parents: Vec<String> = (1..=n).map(|i| format!("p{i}")).collect();
+    links(server, id, parents.iter().map(|p| subtask(p, id)).collect()).await;
+    labels(server, id, &[]).await;
+    for p in &parents {
+        links(server, p, vec![subtask(p, id)]).await;
+        labels(server, p, &[]).await;
+    }
+}
+
+#[tokio::test]
+async fn the_epic_search_stays_silent_once_it_runs_out_of_reads() {
+    // Sixteen reads: two for the card, two per parent, so seven parents are
+    // all read and an eighth is not.
+    for (parents, want) in [
+        (7, "ok WEB-58 → doing · serves no epic"),
+        (8, "ok WEB-58 → doing"),
+    ] {
+        let server = MockServer::start().await;
+        card58(&server, "sprint").await;
+        epic_board(&server).await;
+        flat_parents(&server, "t58", parents).await;
+        accept_writes(&server).await;
+        let out = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
+            .await
+            .unwrap();
+        assert_eq!(out, want, "{parents} parents");
+    }
+}
+
+#[tokio::test]
+async fn the_epic_search_ends_on_a_loop_of_links() {
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    let loop_links = || vec![subtask("a1", "t58"), subtask("t58", "a1")];
+    links(&server, "t58", loop_links()).await;
+    links(&server, "a1", loop_links()).await;
+    labels(&server, "t58", &[]).await;
+    labels(&server, "a1", &[]).await;
+    accept_writes(&server).await;
+    let out = ops::start_card(&client(&server), now(), &start("WEB-58", "agent-1", "plan"))
+        .await
+        .unwrap();
+    assert_eq!(out, "ok WEB-58 → doing · serves no epic");
+}
+
+#[tokio::test]
+async fn serves_refuses_a_goal_that_sits_under_the_card() {
+    // Epic t1 > WEB-58 > t2 > WEB-3: WEB-3 reaches the epic only through
+    // WEB-58, so linking it as WEB-58's parent would close a loop.
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    card(&server, "WEB-3", "t3", "p-web", WS).await;
+    labels(&server, "t3", &[]).await;
+    links(&server, "t3", vec![subtask("t2", "t3")]).await;
+    labels(&server, "t2", &[]).await;
+    links(
+        &server,
+        "t2",
+        vec![subtask("t58", "t2"), subtask("t2", "t3")],
+    )
+    .await;
+    labels(&server, "t58", &[]).await;
+    links(
+        &server,
+        "t58",
+        vec![subtask("t1", "t58"), subtask("t58", "t2")],
+    )
+    .await;
+    labels(&server, "t1", &["epic"]).await;
+    links(&server, "t1", vec![subtask("t1", "t58")]).await;
+    accept_relation_writes(&server).await;
+    accept_writes(&server).await;
+    let err = ops::start_card(&client(&server), now(), &serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "WEB-3 already sits under WEB-58, so it cannot be WEB-58's parent too"
+    );
+    assert!(write_requests(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn serves_refuses_a_goal_whose_search_was_cut_short() {
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    card(&server, "WEB-3", "t3", "p-web", WS).await;
+    flat_parents(&server, "t3", 8).await;
+    accept_writes(&server).await;
+    let err = ops::start_card(&client(&server), now(), &serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "the search above WEB-3 stopped at its bound before finding a card labelled epic: \
+         name the epic itself, or a card nearer it"
+    );
+    assert!(write_requests(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn file_card_into_sprint_without_serves_warns_without_a_read() {
+    let server = MockServer::start().await;
+    epic_intake_board(&server).await;
+    accept_create(&server, "p-web").await;
+    let card = NewCard {
+        column: Some("Sprint"),
+        serves: None,
+        ..new_card_serving("unused")
+    };
+    let out = ops::file_card(&client(&server), &card).await.unwrap();
+    assert_eq!(out, "ok WEB-66 · serves no epic");
+    let card = NewCard {
+        serves: None,
+        ..new_card_serving("unused")
+    };
+    let out = ops::file_card(&client(&server), &card).await.unwrap();
+    assert_eq!(
+        out, "ok WEB-66",
+        "into Backlog the card is not planned work"
+    );
+}
+
+#[tokio::test]
+async fn serves_finds_the_card_above_the_goal_even_past_an_epic() {
+    // WEB-3 sits under epic t1 and also under t2, which sits under WEB-58.
+    // The epic is met first; the loop through WEB-58 must still be refused.
+    let server = MockServer::start().await;
+    card58(&server, "sprint").await;
+    epic_board(&server).await;
+    card(&server, "WEB-3", "t3", "p-web", WS).await;
+    labels(&server, "t3", &[]).await;
+    links(
+        &server,
+        "t3",
+        vec![subtask("t1", "t3"), subtask("t2", "t3")],
+    )
+    .await;
+    labels(&server, "t1", &["epic"]).await;
+    links(&server, "t1", vec![subtask("t1", "t3")]).await;
+    labels(&server, "t2", &[]).await;
+    links(
+        &server,
+        "t2",
+        vec![subtask("t58", "t2"), subtask("t2", "t3")],
+    )
+    .await;
+    accept_relation_writes(&server).await;
+    accept_writes(&server).await;
+    let err = ops::start_card(&client(&server), now(), &serving("WEB-3")).await;
+    assert_eq!(
+        err.unwrap_err().to_string(),
+        "WEB-3 already sits under WEB-58, so it cannot be WEB-58's parent too"
+    );
+    assert!(write_requests(&server).await.is_empty());
 }

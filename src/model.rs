@@ -114,6 +114,10 @@ pub struct Label {
     pub name: String,
     #[serde(default)]
     pub task_id: Option<String>,
+    /// Set while Kaneo deletes the workspace label, which it does in batches:
+    /// the rows stay listed until the last batch.
+    #[serde(default)]
+    pub deletion_started_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

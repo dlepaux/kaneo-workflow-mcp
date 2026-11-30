@@ -8,7 +8,7 @@
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 
-use crate::model::{Column, Relation};
+use crate::model::{Column, Label, Relation};
 
 /// The cap line is `Column limit: <column> holds at most <n> cards`, and the
 /// column it names must be the work-in-progress column: a cap on any other
@@ -22,6 +22,11 @@ const ACTIVE_PHRASE: &str = "Work in progress: ";
 const ACTIVE_FALLBACKS: [&str; 2] = ["doing", "in-progress"];
 /// The line naming the column new cards go to, like `New cards go to: Backlog`.
 const DEFAULT_COLUMN_PHRASE: &str = "New cards go to: ";
+/// The line naming the label that marks an epic, like `Epic label: epic`.
+/// Kaneo has no epics of its own: this line is what turns the epic checks on.
+const EPIC_LABEL_PHRASE: &str = "Epic label: ";
+/// How many subtask levels above a card are searched for its epic.
+pub const EPIC_DEPTH: usize = 4;
 pub const SPRINT: &str = "sprint";
 pub const BACKLOG: &str = "backlog";
 pub const OPERATOR_DECISION: &str = "operator-decision";
@@ -109,6 +114,20 @@ pub enum RuleError {
     KindChange(&'static str, &'static str),
     #[error("nothing to change")]
     EmptyEdit,
+    #[error(
+        "{0} states no \"Epic label: <label>\" line, so serves has nothing to check the epic against"
+    )]
+    NoEpicLabel(String),
+    #[error(
+        "{ticket} is not labelled {label} and sits under no card that is, within {EPIC_DEPTH} levels: name the epic itself"
+    )]
+    ServesNoEpic { ticket: String, label: String },
+    #[error(
+        "the search above {ticket} stopped at its bound before finding a card labelled {label}: name the epic itself, or a card nearer it"
+    )]
+    EpicSearchCut { ticket: String, label: String },
+    #[error("{goal} already sits under {ticket}, so it cannot be {ticket}'s parent too")]
+    GoalUnderCard { goal: String, ticket: String },
 }
 
 /// A ticket such as `ABC-12`, split into project slug and card number.
@@ -316,6 +335,32 @@ pub fn default_column(description: &str) -> Option<&str> {
     stated(description, DEFAULT_COLUMN_PHRASE)
 }
 
+/// The label a project says marks an epic, if it states one.
+pub fn epic_label(description: &str) -> Option<&str> {
+    stated(description, EPIC_LABEL_PHRASE)
+}
+
+/// The cards `task_id` is a subtask of: the parents of its `subtask` links.
+pub fn subtask_parents<'a>(relations: &'a [Relation], task_id: &str) -> Vec<&'a str> {
+    relations
+        .iter()
+        .filter(|r| {
+            r.relation_type == "subtask"
+                && r.target_task.id == task_id
+                && r.source_task.id != task_id
+        })
+        .map(|r| r.source_task.id.as_str())
+        .collect()
+}
+
+/// Whether a card's labels include `name`. A label Kaneo is part way through
+/// deleting still has rows for a while, and no longer counts.
+pub fn has_label(labels: &[Label], name: &str) -> bool {
+    labels
+        .iter()
+        .any(|l| l.deletion_started_at.is_none() && l.name.eq_ignore_ascii_case(name))
+}
+
 /// Letters and digits only, lowercased, so `To Do`, `to-do` and `TODO` meet.
 fn column_key(s: &str) -> String {
     s.chars()
@@ -453,7 +498,12 @@ pub fn check_date_order(start: Option<&str>, due: Option<&str>) -> Result<(), Ru
 /// done in Kaneo itself. Rules the old text left broken are not held against
 /// the edit that repairs them.
 pub fn check_description_rules(old: &str, new: &str, columns: &[Column]) -> Result<(), RuleError> {
-    for phrase in [CAP_PREFIX, ACTIVE_PHRASE, DEFAULT_COLUMN_PHRASE] {
+    for phrase in [
+        CAP_PREFIX,
+        ACTIVE_PHRASE,
+        DEFAULT_COLUMN_PHRASE,
+        EPIC_LABEL_PHRASE,
+    ] {
         if stated(old, phrase).is_some() && stated(new, phrase).is_none() {
             return Err(RuleError::DroppedRule(phrase.trim_end()));
         }
@@ -1154,5 +1204,57 @@ mod tests {
             check("- Work in progress: Review"),
             Err(RuleError::UnknownColumn { .. })
         ));
+    }
+
+    #[test]
+    fn the_epic_label_line_names_the_label_and_is_kept_by_an_edit() {
+        let old = "Board.\n- Epic label: epic\n- New cards go to: Backlog";
+        assert_eq!(epic_label(old), Some("epic"));
+        assert_eq!(epic_label("- New cards go to: Backlog"), None);
+        let board = sprint_board();
+        assert_eq!(
+            check_description_rules(old, "Board.\n- New cards go to: Backlog", &board),
+            Err(RuleError::DroppedRule("Epic label:"))
+        );
+        assert!(
+            check_description_rules(
+                old,
+                "- Epic label: goal\n- New cards go to: Backlog",
+                &board
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn subtask_parents_are_the_sources_of_links_that_target_the_card() {
+        let mut parent = rel("subtask", "p-web", false);
+        parent.source_task.id = "epic".into();
+        let mut child = rel("subtask", "p-web", false);
+        child.source_task.id = "me".into();
+        child.target_task.id = "kid".into();
+        let related = rel("related", "p-web", false);
+        let mut own = rel("subtask", "p-web", false);
+        own.source_task.id = "me".into();
+        let links = [parent, child, related, own];
+        assert_eq!(subtask_parents(&links, "me"), vec!["epic"]);
+        assert!(subtask_parents(&links, "nobody").is_empty());
+    }
+
+    #[test]
+    fn a_label_being_deleted_no_longer_counts() {
+        let label = |name: &str, deleting: Option<&str>| Label {
+            id: "l".into(),
+            name: name.into(),
+            task_id: Some("me".into()),
+            deletion_started_at: deleting.map(Into::into),
+        };
+        assert!(has_label(&[label("Epic", None)], "epic"));
+        assert!(!has_label(
+            &[label("epic", Some("2026-11-30T10:00:00Z"))],
+            "epic"
+        ));
+        assert!(!has_label(&[label("epics", None)], "epic"));
+        assert!(!has_label(&[], "epic"));
     }
 }
