@@ -323,7 +323,7 @@ impl KaneoClient {
     }
 
     /// One of Kaneo's single-field routes (`title`, `priority`, `assignee`,
-    /// `due-date`, `description`). They never touch the status or position,
+    /// `description`). They never touch the status or position,
     /// so an edit cannot undo a move another session made meanwhile.
     pub async fn update_task_field(
         &self,

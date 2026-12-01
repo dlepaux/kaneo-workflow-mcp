@@ -61,7 +61,7 @@ impl Session {
         panic!("no response to request {id}");
     }
 
-    async fn handshake(&mut self) {
+    async fn handshake(&mut self) -> Value {
         let init = self
             .request(
                 1,
@@ -73,6 +73,7 @@ impl Session {
         assert_eq!(init["result"]["serverInfo"]["name"], "kaneo-workflow-mcp");
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
+        init
     }
 }
 
@@ -195,4 +196,119 @@ async fn answers_version_without_any_env_and_refuses_unknown_arguments() {
     let unknown = run("--serve").await.unwrap();
     assert_eq!(unknown.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown argument \"--serve\""));
+}
+
+#[tokio::test]
+async fn no_tool_takes_a_date_or_speaks_of_sprints() {
+    // Cards keep no dates and boards run no sprints since 2.0: neither the
+    // instructions nor any tool, argument or description may offer them.
+    let mut s = Session::spawn("http://127.0.0.1:9");
+    let init = s.handshake().await;
+    let list = s.request(2, "tools/list", json!({})).await;
+    for tool in ["file_card", "edit_card"] {
+        let t = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == tool)
+            .unwrap();
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
+        assert!(!props.contains_key("start"), "{tool} takes a start date");
+        assert!(!props.contains_key("due"), "{tool} takes a due date");
+    }
+    let said = format!("{} {}", init["result"]["instructions"], list["result"]).to_lowercase();
+    for word in ["sprint", "due date", "start date"] {
+        assert!(!said.contains(word), "the server still mentions {word:?}");
+    }
+}
+
+/// A Kaneo with the board WEB, without the epic line, and its whole board
+/// on one page: WEB-1 dated, WEB-2 not.
+async fn one_board() -> MockServer {
+    let kaneo = MockServer::start().await;
+    let get = |p: &str, body: Value| {
+        Mock::given(method("GET"))
+            .and(path(p.to_owned()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+    };
+    get(
+        "/api/auth/organization/list",
+        json!([{"id": "ws1", "name": "w", "slug": "w"}]),
+    )
+    .mount(&kaneo)
+    .await;
+    get(
+        "/api/project",
+        json!([{"id": "p-web", "name": "Web", "slug": "WEB", "description": ""}]),
+    )
+    .mount(&kaneo)
+    .await;
+    get(
+        "/api/task/tasks/p-web",
+        json!({
+            "data": {"columns": [
+                {"slug": "backlog", "name": "Backlog", "tasks": [
+                    {"id": "t1", "title": "a", "number": 1, "status": "backlog", "projectId": "p-web",
+                     "dueDate": "2026-11-01T22:59:00.000Z"},
+                    {"id": "t2", "title": "b", "number": 2, "status": "backlog", "projectId": "p-web"}
+                ]}
+            ]},
+            "pagination": {"totalPages": 1}
+        }),
+    )
+    .mount(&kaneo)
+    .await;
+    kaneo
+}
+
+fn command(kaneo: &MockServer, args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(args)
+        .env("KANEO_API_URL", format!("{}/api", kaneo.uri()))
+        .env("KANEO_API_KEY", "test-key")
+        .stdin(Stdio::null());
+    c
+}
+
+#[tokio::test]
+async fn clear_dates_prints_the_count_and_the_tickets_and_refuses_bad_arguments() {
+    let kaneo = one_board().await;
+    for args in [
+        &["clear-dates", "web", "--dry-run"][..],
+        &["clear-dates", "--dry-run", "WEB"][..],
+    ] {
+        let out = command(&kaneo, args).output().await.unwrap();
+        assert!(out.status.success(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "would clear dates on 1 card: WEB-1\n"
+        );
+    }
+    let calls = kaneo.received_requests().await.unwrap();
+    assert!(calls.iter().all(|r| r.method.as_str() == "GET"));
+    for args in [
+        &["clear-dates"][..],
+        &["clear-dates", "--dry-run"][..],
+        &["clear-dates", "WEB", "OPS"][..],
+        &["clear-dates", "WEB", "--force"][..],
+    ] {
+        let out = command(&kaneo, args).output().await.unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unserved_runs_without_any_sprint_configuration() {
+    let kaneo = one_board().await;
+    let out = command(&kaneo, &["unserved", "WEB"])
+        .env_remove("KANEO_SPRINT_PROJECT")
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "WEB\tepic checks are off: no \"Epic label: epic\" line\n"
+    );
 }
