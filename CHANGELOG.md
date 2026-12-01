@@ -4,6 +4,56 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org) within the scope the README declares.
 
+## [2.0.0] - 2026-12-01
+
+Planning moves from sprints and dates to one goal per board: the epic in its
+work-in-progress column. A sprint card that names epics, and dates that drift out of
+step with the work, made two sources of truth for what a board is doing; the epic in
+progress is the only one left. Sprints, the date fields and the notes built on them go,
+which breaks tool arguments, write answers and the `unserved` findings, hence the major
+release.
+
+### Removed
+
+- Sprints: `KANEO_SPRINT_PROJECT` is no longer read, and is ignored if still set. No
+  tool reads a sprint card or its goal lines any more.
+- The goal-model notes after ` · ` on the answers of `start_card`, `move_card`,
+  `file_card` and `link`: `an epic is not pulled`, `not linked to an open sprint card`,
+  `serves no epic`, `serves none of the sprint's epics (…)` and `epic check failed: …`.
+  `unserved` is the one check, and `serves` is still refused when wrong.
+- The `start` and `due` arguments of `file_card` and `edit_card`, and the dates in the
+  `card_brief` header and the `board_digest` and `list_cards` lines.
+
+### Changed
+
+- `pause_card` sends a card to Backlog, else the board's intake column, else its first
+  open column. It never reads the card's links.
+- On a board with `Epic label: epic`, `start_card` starts an epic past the cap and
+  refuses a second epic in the work-in-progress column, naming the one already there.
+  Epics there do not count against the cap, in `start_card` and in `board_digest`.
+  Without the line, an epic is a card like any other.
+- `unserved <SLUG>...` keeps its `<ticket>\t<problem>` lines and its exit codes, and
+  needs no sprint configuration. It now lists the cards in the work-in-progress column
+  that are not under the epic there (`not under <ticket>, the board's goal`), or every
+  card there when the board has no epic in progress
+  (`no epic in <column>: the board has no goal`), plus one line for a board with two
+  epics in progress. A board without the epic line still prints
+  `epic checks are off: no "Epic label: epic" line`.
+- A card that still has a start or due date loses both the next time `edit_card` writes
+  it. Kaneo clears a start date only through its replacing write, which takes no explicit
+  null for a date and stores a date it is not sent as none, so the server sends the card
+  back without its dates. That write carries the status and position read a moment
+  earlier, so a move landing in between is undone: a narrow race, on dated cards only.
+  An edit of a dateless card still uses the single-field routes, which race with
+  nothing.
+
+### Added
+
+- `kaneo-workflow-mcp clear-dates <SLUG> [--dry-run]` clears start and due on every card
+  of a board, Backlog, planned and archived cards included, once, at the move to 2.0. It
+  prints the count and the tickets, writes nothing on a dry run, and a second run finds
+  nothing to clear. It is a command, not a tool.
+
 ## [1.3.0] - 2026-11-30
 
 One goal model: a sprint names its epics, planned work sits under one of them, and an
@@ -97,6 +147,7 @@ The first public release.
 - Release archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`, with `SHA256SUMS` and build provenance attestations.
 
+[2.0.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v2.0.0
 [1.3.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.3.0
 [1.2.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.1.0
