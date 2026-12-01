@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org) within the scope the README declares.
 
-## [2.0.0] - 2026-12-01
+## [2.0.0] - 2026-12-02
 
 Planning moves from sprints and dates to one goal per board: the epic in its
 work-in-progress column. A sprint card that names epics, and dates that drift out of
@@ -31,14 +31,17 @@ release.
 - On a board with `Epic label: epic`, `start_card` starts an epic past the cap and
   refuses a second epic in the work-in-progress column, naming the one already there.
   Epics there do not count against the cap, in `start_card` and in `board_digest`.
-  Without the line, an epic is a card like any other.
+  Without the line, an epic is a card like any other. A malformed `Epic label:` line
+  now refuses `start_card` on that board, as a malformed cap line does, where 1.x only
+  noted it.
 - `unserved <SLUG>...` keeps its `<ticket>\t<problem>` lines and its exit codes, and
   needs no sprint configuration. It now lists the cards in the work-in-progress column
   that are not under the epic there (`not under <ticket>, the board's goal`), or every
   card there when the board has no epic in progress
   (`no epic in <column>: the board has no goal`), plus one line for a board with two
   epics in progress. A board without the epic line still prints
-  `epic checks are off: no "Epic label: epic" line`.
+  `epic checks are off: no "Epic label: epic" line`, and one without a
+  work-in-progress column now says so instead of printing nothing.
 - A card that still has a start or due date loses both the next time `edit_card` writes
   it. Kaneo clears a start date only through its replacing write, which takes no explicit
   null for a date and stores a date it is not sent as none, so the server sends the card
@@ -52,7 +55,8 @@ release.
 - `kaneo-workflow-mcp clear-dates <SLUG> [--dry-run]` clears start and due on every card
   of a board, Backlog, planned and archived cards included, once, at the move to 2.0. It
   prints the count and the tickets, writes nothing on a dry run, and a second run finds
-  nothing to clear. It is a command, not a tool.
+  nothing to clear. It reads up to 10,000 cards and refuses a larger board before any
+  write. It is a command, not a tool, and is not part of the stable interface.
 
 ## [1.3.0] - 2026-11-30
 

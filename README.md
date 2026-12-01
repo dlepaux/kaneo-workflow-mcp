@@ -209,7 +209,9 @@ kaneo-workflow-mcp clear-dates ABC --dry-run
 kaneo-workflow-mcp clear-dates ABC
 ```
 
-It prints the count and the tickets, and a second run finds nothing to clear.
+It prints the count and the tickets, and a second run finds nothing to clear. It reads up
+to 10,000 cards, and refuses a larger board before writing anything. It exists for the
+move to 2.0 and may go in a minor release.
 
 ## Versioning
 
@@ -222,7 +224,7 @@ which a minor or patch release will not break, is:
   may parse;
 - the write answers listed under Tools, up to the `<rules>` text after `ok <project id> ·`;
 - the environment variables, the command-line flags and commands (`unserved` and its
-  `<ticket>\t<problem>` lines, `clear-dates`), the exit codes (0, 1 when the server or a command stops
+  `<ticket>\t<problem>` lines), the exit codes (0, 1 when the server or a command stops
   on an error, 2 for an unknown or malformed argument), and the release asset names.
 
 The server follows the Kaneo API of its release date, and the contract tests check it
