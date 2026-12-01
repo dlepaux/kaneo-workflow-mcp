@@ -9,7 +9,7 @@
 //! Without them the server falls back to what a board's columns already say,
 //! so a default Kaneo board works as it is.
 
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::model::{Column, Label, RelatedTask, Relation};
 
@@ -25,16 +25,15 @@ const ACTIVE_PHRASE: &str = "Work in progress: ";
 const ACTIVE_FALLBACKS: [&str; 2] = ["doing", "in-progress"];
 /// The line naming the column new cards go to, like `New cards go to: Backlog`.
 const DEFAULT_COLUMN_PHRASE: &str = "New cards go to: ";
-/// `Epic label: epic` turns the epic checks on. Kaneo has no epics of its own,
-/// and the label is always `epic`, as on the Goals page: a label each board
-/// chose would let an agent silence the checks by naming another one.
+/// `Epic label: epic` turns the epic rules on: an epic in the work-in-progress
+/// column is the board's goal, one at a time, outside the cap. Kaneo has no
+/// epics of its own, and the label is always `epic`, as on the Goals page: a
+/// label each board chose would let an agent silence the rules by naming
+/// another one.
 const EPIC_LABEL_PHRASE: &str = "Epic label: ";
 pub const EPIC_LABEL: &str = "epic";
 /// How many subtask levels above a card are searched for its epic.
 pub const EPIC_DEPTH: usize = 4;
-/// What a sprint goal says before the epics it advances.
-const ADVANCES: &str = "advances ";
-pub const SPRINT: &str = "sprint";
 pub const BACKLOG: &str = "backlog";
 pub const OPERATOR_DECISION: &str = "operator-decision";
 const DECISION_PREFIX: &str = "DECISION ";
@@ -97,8 +96,6 @@ pub enum RuleError {
     NoDefaultColumn,
     #[error("priority {0:?} is not one of no-priority, low, medium, high, urgent")]
     BadPriority(String),
-    #[error("{0} {1:?} is not a date (2026-11-01) or an RFC 3339 time")]
-    BadDate(&'static str, String),
     #[error("relation kind {0:?} is not one of blocks, related, subtask")]
     BadRelationKind(String),
     #[error("a card cannot be linked to itself")]
@@ -111,8 +108,6 @@ pub enum RuleError {
         ticket: String,
         other: String,
     },
-    #[error("start {0} is after due {1}")]
-    DateOrder(String, String),
     #[error("a {0} comment is a record and is not deleted; edit it instead")]
     RecordComment(&'static str),
     #[error("the new description drops the {0:?} line the old one stated")]
@@ -139,6 +134,10 @@ pub enum RuleError {
     EpicSearchCut(String),
     #[error("{goal} already sits under {ticket}, so it cannot be {ticket}'s parent too")]
     GoalUnderCard { goal: String, ticket: String },
+    #[error(
+        "{column} already holds the epic {held}, the board's goal: one goal at a time, so close or pause it first"
+    )]
+    SecondEpic { column: String, held: String },
 }
 
 /// A ticket such as `ABC-12`, split into project slug and card number.
@@ -261,42 +260,6 @@ pub fn active_column<'a>(
         .find_map(|slug| columns.iter().find(|c| c.slug == *slug)))
 }
 
-/// The open cards on the sprints project that `task_id` has a `related` link
-/// to. Only the other end of each link counts, so a card on the sprints
-/// project does not match itself.
-pub fn open_sprint_links<'a>(
-    relations: &'a [Relation],
-    task_id: &str,
-    sprint_project_id: &str,
-) -> Vec<&'a RelatedTask> {
-    relations
-        .iter()
-        .filter(|r| r.relation_type == "related")
-        .map(|r| {
-            if r.source_task.id == task_id {
-                &r.target_task
-            } else {
-                &r.source_task
-            }
-        })
-        .filter(|other| other.project_id == sprint_project_id && !other.is_completed)
-        .collect()
-}
-
-/// The board rule for a pause: back to Sprint when the card is still linked to
-/// an open sprint card, otherwise to Backlog. Without a sprints project the
-/// rule is always Backlog.
-pub fn pause_destination(
-    relations: &[Relation],
-    task_id: &str,
-    sprint_project_id: Option<&str>,
-) -> &'static str {
-    match sprint_project_id {
-        Some(sprint) if !open_sprint_links(relations, task_id, sprint).is_empty() => SPRINT,
-        _ => BACKLOG,
-    }
-}
-
 /// The first column, in the board's order, that is neither the
 /// work-in-progress nor the final column: where unstarted work waits on a
 /// board that names no column for it.
@@ -306,20 +269,17 @@ fn first_open<'a>(columns: &'a [Column], active: Option<&str>) -> Option<&'a Col
         .find(|c| !c.is_final && Some(c.slug.as_str()) != active)
 }
 
-/// Where a pause lands: the rule's column (Sprint or Backlog) when the board
-/// has it, then Backlog (a Sprint pause on a board without Sprint), then the
-/// intake column the description states, then the board's first open column.
-/// Never the work-in-progress or the final column.
+/// Where a pause lands: Backlog when the board has it, then the intake column
+/// the description states, then the board's first open column. Never the
+/// work-in-progress or the final column.
 pub fn pause_column<'a>(
     columns: &'a [Column],
-    rule: &str,
     description: &str,
     active: Option<&str>,
 ) -> Result<&'a Column, RuleError> {
-    let open = |c: &&Column| !c.is_final && Some(c.slug.as_str()) != active;
-    if let Some(c) = [rule, BACKLOG]
+    if let Some(c) = columns
         .iter()
-        .find_map(|slug| columns.iter().filter(open).find(|c| c.slug == *slug))
+        .find(|c| c.slug == BACKLOG && !c.is_final && Some(c.slug.as_str()) != active)
     {
         return Ok(c);
     }
@@ -330,7 +290,7 @@ pub fn pause_column<'a>(
         }
         return Ok(column);
     }
-    first_open(columns, active).ok_or_else(|| RuleError::NoColumn(rule.to_owned()))
+    first_open(columns, active).ok_or_else(|| RuleError::NoColumn(BACKLOG.to_owned()))
 }
 
 /// Where a new card goes when the caller names no column: the intake column
@@ -367,7 +327,7 @@ pub fn default_column(description: &str) -> Option<&str> {
     stated(description, DEFAULT_COLUMN_PHRASE)
 }
 
-/// Whether the project turned the epic checks on. A line naming any label
+/// Whether the project turned the epic rules on. A line naming any label
 /// but `epic` is an error rather than off, so a typo cannot pass unnoticed.
 pub fn epics_checked(description: &str) -> Result<bool, RuleError> {
     match stated(description, EPIC_LABEL_PHRASE) {
@@ -375,30 +335,6 @@ pub fn epics_checked(description: &str) -> Result<bool, RuleError> {
         Some(label) if label.eq_ignore_ascii_case(EPIC_LABEL) => Ok(true),
         Some(label) => Err(RuleError::EpicLabelFixed(label.to_owned())),
     }
-}
-
-/// The epics a sprint card's goals name: the tickets after `advances` on
-/// each goal line, in any case, up to the next dash (`—`, `–` or ` - `), as
-/// in `<outcome> — advances HL-12 — done when <check>`. Tickets elsewhere on
-/// the card are not goals.
-pub fn goal_epics(description: &str) -> Vec<Ticket> {
-    description
-        .lines()
-        .filter_map(|line| {
-            // Lowercasing ASCII keeps every byte offset, so `at` indexes `line`.
-            let at = line.to_ascii_lowercase().find(ADVANCES)? + ADVANCES.len();
-            let rest = &line[at..];
-            let end = ["—", "–", " - "]
-                .iter()
-                .filter_map(|dash| rest.find(dash))
-                .min()
-                .unwrap_or(rest.len());
-            Some(&rest[..end])
-        })
-        .flat_map(|named| named.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')))
-        .filter(|word| word.contains('-'))
-        .filter_map(|word| parse_ticket(word).ok())
-        .collect()
 }
 
 /// The cards `task_id` is a subtask of, as its `subtask` links name them,
@@ -513,19 +449,6 @@ pub fn relation_kind(raw: &str) -> Result<&'static str, RuleError> {
         .ok_or_else(|| RuleError::BadRelationKind(raw.to_owned()))
 }
 
-/// A bare date becomes midday UTC, which is the same calendar day from
-/// UTC-11 to UTC+11, so the board shows the day that was meant wherever it
-/// is read. A full time is kept, in UTC.
-pub fn date(field: &'static str, raw: &str) -> Result<String, RuleError> {
-    let raw = raw.trim();
-    if let Ok(day) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(format!("{day}T12:00:00.000Z"));
-    }
-    DateTime::parse_from_rfc3339(raw)
-        .map(|t| t.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true))
-        .map_err(|_| RuleError::BadDate(field, raw.to_owned()))
-}
-
 /// The reserved prefix a comment starts with, or `plain`.
 pub fn comment_kind(text: &str) -> &'static str {
     let text = text.trim_start();
@@ -541,15 +464,6 @@ pub fn check_comment_delete(text: &str) -> Result<(), RuleError> {
     match comment_kind(text) {
         "plain" => Ok(()),
         kind => Err(RuleError::RecordComment(kind)),
-    }
-}
-
-/// Kaneo refuses a start after the due date, but only after a write began;
-/// both are normalised UTC times, so they compare as text.
-pub fn check_date_order(start: Option<&str>, due: Option<&str>) -> Result<(), RuleError> {
-    match (start, due) {
-        (Some(s), Some(d)) if s > d => Err(RuleError::DateOrder(s.to_owned(), d.to_owned())),
-        _ => Ok(()),
     }
 }
 
@@ -598,6 +512,19 @@ pub fn check_comment_edit(old: &str, new: &str) -> Result<(), RuleError> {
     } else {
         Err(RuleError::KindChange(was, is))
     }
+}
+
+/// One goal at a time: an epic enters the work-in-progress column only when
+/// no other epic is there. `held` are the epics there now, not counting the
+/// card being started, so taking over the goal itself is allowed.
+pub fn check_one_epic(column: &str, held: &[String]) -> Result<(), RuleError> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    Err(RuleError::SecondEpic {
+        column: column.to_owned(),
+        held: held.join(", "),
+    })
 }
 
 pub fn final_column(columns: &[Column]) -> Result<&str, RuleError> {
@@ -839,37 +766,6 @@ mod tests {
     }
 
     #[test]
-    fn pause_goes_to_sprint_only_when_linked_to_an_open_sprint_card() {
-        assert_eq!(
-            pause_destination(&[rel("related", "p-spr", false)], "me", Some("p-spr")),
-            SPRINT
-        );
-        assert_eq!(
-            pause_destination(&[rel("related", "p-spr", true)], "me", Some("p-spr")),
-            BACKLOG
-        );
-        assert_eq!(
-            pause_destination(&[rel("blocks", "p-spr", false)], "me", Some("p-spr")),
-            BACKLOG
-        );
-        assert_eq!(
-            pause_destination(&[rel("related", "p-api", false)], "me", Some("p-spr")),
-            BACKLOG
-        );
-        assert_eq!(
-            pause_destination(&[rel("related", "p-spr", false)], "me", None),
-            BACKLOG
-        );
-    }
-
-    #[test]
-    fn a_card_on_the_sprints_project_does_not_match_itself() {
-        // The card "me" lives on p-spr and links to a card elsewhere.
-        let r = rel_on("related", "p-api", false, "p-spr");
-        assert_eq!(pause_destination(&[r], "me", Some("p-spr")), BACKLOG);
-    }
-
-    #[test]
     fn final_column_is_the_one_kaneo_marks_final() {
         let cols = vec![col("doing", "", false), col("shipped", "", true)];
         assert_eq!(final_column(&cols).unwrap(), "shipped");
@@ -995,31 +891,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_goes_to_the_rule_column_when_the_board_has_it() {
+    fn a_pause_goes_to_backlog_whatever_the_intake_line_says() {
         let desc = "- New cards go to: Sprint";
         assert_eq!(
-            pause_column(&sprint_board(), BACKLOG, desc, Some("doing"))
+            pause_column(&sprint_board(), desc, Some("doing"))
                 .unwrap()
                 .slug,
-            "backlog"
-        );
-        assert_eq!(
-            pause_column(&sprint_board(), SPRINT, desc, Some("doing"))
-                .unwrap()
-                .slug,
-            "sprint"
-        );
-    }
-
-    #[test]
-    fn a_sprint_pause_on_a_board_without_sprint_falls_back_to_backlog_first() {
-        let cols = vec![
-            col("backlog", "Backlog", false),
-            col("to-do", "To-Do", false),
-        ];
-        let desc = "- New cards go to: To-Do";
-        assert_eq!(
-            pause_column(&cols, SPRINT, desc, None).unwrap().slug,
             "backlog"
         );
     }
@@ -1033,18 +910,16 @@ mod tests {
             col("done", "Done", true),
         ];
         let desc = "Web app.\n\n- New cards go to: Ready\n";
-        for rule in [BACKLOG, SPRINT] {
-            assert_eq!(
-                pause_column(&cols, rule, desc, Some("doing")).unwrap().slug,
-                "ready"
-            );
-        }
+        assert_eq!(
+            pause_column(&cols, desc, Some("doing")).unwrap().slug,
+            "ready"
+        );
     }
 
     #[test]
     fn a_pause_on_a_default_board_goes_to_its_first_open_column() {
         assert_eq!(
-            pause_column(&kaneo_default(), BACKLOG, "", Some("in-progress"))
+            pause_column(&kaneo_default(), "", Some("in-progress"))
                 .unwrap()
                 .slug,
             "to-do"
@@ -1052,13 +927,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_never_lands_in_the_active_column_even_when_the_rule_names_it() {
-        let desc = "- Work in progress: Sprint";
+    fn a_pause_never_lands_in_the_active_column_even_when_it_is_backlog() {
+        let desc = "- Work in progress: Backlog";
         assert_eq!(
-            pause_column(&sprint_board(), SPRINT, desc, Some("sprint"))
+            pause_column(&sprint_board(), desc, Some("backlog"))
                 .unwrap()
                 .slug,
-            "backlog"
+            "sprint"
         );
     }
 
@@ -1080,7 +955,7 @@ mod tests {
     fn a_pause_with_nowhere_to_go_is_refused() {
         let cols = vec![col("doing", "Doing", false), col("done", "Done", true)];
         assert_eq!(
-            pause_column(&cols, BACKLOG, "", Some("doing")).unwrap_err(),
+            pause_column(&cols, "", Some("doing")).unwrap_err(),
             RuleError::NoColumn(BACKLOG.into())
         );
     }
@@ -1089,11 +964,11 @@ mod tests {
     fn a_pause_never_falls_back_into_the_active_or_the_final_column() {
         let cols = vec![col("doing", "Doing", false), col("done", "Done", true)];
         assert_eq!(
-            pause_column(&cols, BACKLOG, "- New cards go to: Doing", Some("doing")).unwrap_err(),
+            pause_column(&cols, "- New cards go to: Doing", Some("doing")).unwrap_err(),
             RuleError::PauseIntake("doing".into())
         );
         assert_eq!(
-            pause_column(&cols, BACKLOG, "- New cards go to: Done", Some("doing")).unwrap_err(),
+            pause_column(&cols, "- New cards go to: Done", Some("doing")).unwrap_err(),
             RuleError::PauseIntake("done".into())
         );
     }
@@ -1132,22 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn dates_take_a_day_or_a_full_time() {
-        assert_eq!(
-            date("due", "2026-11-01").unwrap(),
-            "2026-11-01T12:00:00.000Z"
-        );
-        assert_eq!(
-            date("due", "2026-11-01T23:59:00+01:00").unwrap(),
-            "2026-11-01T22:59:00.000Z"
-        );
-        assert_eq!(
-            date("due", "01/11/2026"),
-            Err(RuleError::BadDate("due", "01/11/2026".into()))
-        );
-    }
-
-    #[test]
     fn priorities_and_relation_kinds_are_closed_sets() {
         assert_eq!(priority(" High ").unwrap(), "high");
         assert!(priority("p1").is_err());
@@ -1179,11 +1038,14 @@ mod tests {
     }
 
     #[test]
-    fn start_must_not_follow_due() {
-        let (a, b) = ("2026-10-27T12:00:00.000Z", "2026-11-01T22:59:00.000Z");
-        assert!(check_date_order(Some(a), Some(b)).is_ok());
-        assert!(check_date_order(Some(b), None).is_ok());
-        assert!(check_date_order(Some(b), Some(a)).is_err());
+    fn one_epic_at_a_time_in_the_work_in_progress_column() {
+        assert!(check_one_epic("Doing", &[]).is_ok());
+        assert_eq!(
+            check_one_epic("Doing", &["WEB-40".to_owned()])
+                .unwrap_err()
+                .to_string(),
+            "Doing already holds the epic WEB-40, the board's goal: one goal at a time, so close or pause it first"
+        );
     }
 
     #[test]
@@ -1313,20 +1175,6 @@ mod tests {
             default_column("Intro: New cards go to: Doing\n- New cards go to: Backlog"),
             Some("Backlog")
         );
-    }
-
-    #[test]
-    fn goal_epics_are_the_tickets_after_advances_up_to_the_next_dash() {
-        let card = "**Window:** 2026-11-30 → 2026-12-06\n\n**Goals**\n\
-            1. Goals page live — advances HL-1154, dot-12 — done when HL-9 closes\n\
-            2. Faster CI — advances the HL-1044 epic\n\
-            3. No ticket — advances nothing — done when MK-1 ships\n\
-            4. By hand — Advances MK-7 - done when MK-8 ships\n\
-            5. En dash – advances MK-9 – done when MK-10 ships\n\n\
-            **Not this sprint:** HL-77";
-        let named: Vec<String> = goal_epics(card).iter().map(ToString::to_string).collect();
-        assert_eq!(named, ["HL-1154", "DOT-12", "HL-1044", "MK-7", "MK-9"]);
-        assert!(goal_epics("no goals here").is_empty());
     }
 
     #[test]

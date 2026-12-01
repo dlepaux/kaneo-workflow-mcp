@@ -18,6 +18,8 @@ pub struct Task {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Cards keep no dates since 2.0; these are read only to find the cards
+    /// that still have one, and clear them.
     #[serde(default)]
     pub due_date: Option<String>,
     #[serde(default)]
