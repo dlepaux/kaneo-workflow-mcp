@@ -232,6 +232,8 @@ pub async fn unserved(api: &KaneoClient, boards: &[String]) -> Result<String, Op
         }
         let columns = api.columns(&project.id).await?;
         let Some(active) = workflow::active_column(&columns, description)? else {
+            // Silence would read as "all is well".
+            lines.push(format!("{}\t{}", project.slug, RuleError::NoActiveColumn));
             continue;
         };
         let cards = column_cards(api, &project.id, &active.slug).await?;

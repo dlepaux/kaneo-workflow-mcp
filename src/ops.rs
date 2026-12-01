@@ -15,6 +15,9 @@ use crate::workflow::{self, Decision, RuleError, Ticket};
 pub(crate) const MAX_PAGES: u32 = 20;
 pub const MAX_RECENT: usize = 20;
 pub const MAX_LIST: u32 = 100;
+/// The one-time `clear-dates` must see every card, so it reads further than
+/// a digest: 100 pages of 100 cards.
+const CLEAR_MAX_PAGES: u32 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
@@ -935,11 +938,22 @@ pub async fn projects(api: &KaneoClient) -> Result<String, OpError> {
 /// finds the dated cards; each is read whole before it is written, since the
 /// only write that clears a start date replaces the whole card. Cards with no
 /// date are left alone, so a second run finds nothing to do.
+///
+/// A migration that missed cards would let a second run say "nothing to
+/// clear" while dates remain, so a board past the read bound is refused
+/// before any write rather than cleared in part.
 pub async fn clear_dates(api: &KaneoClient, slug: &str, dry_run: bool) -> Result<String, OpError> {
     let (_, project) = project_by_slug(api, slug).await?;
     let mut dated_cards = Vec::new();
-    for page in 1..=MAX_PAGES {
+    for page in 1..=CLEAR_MAX_PAGES {
         let read = api.tasks(&project.id, None, page).await?;
+        let pages = read.pagination.total_pages;
+        if pages > CLEAR_MAX_PAGES {
+            return Err(OpError::NotFound(format!(
+                "{} holds {pages} pages of 100 cards, more than the {CLEAR_MAX_PAGES} clear-dates reads",
+                project.slug
+            )));
+        }
         let data = read.data;
         let cards = data
             .columns
@@ -948,7 +962,7 @@ pub async fn clear_dates(api: &KaneoClient, slug: &str, dry_run: bool) -> Result
             .chain(data.planned_tasks)
             .chain(data.archived_tasks);
         dated_cards.extend(cards.filter(dated));
-        if page >= read.pagination.total_pages {
+        if page >= pages {
             break;
         }
     }

@@ -3029,3 +3029,57 @@ async fn clear_dates_says_how_far_it_got_when_a_write_fails() {
         "/api/task/t3: HTTP 500: boom (already applied: cleared 1 of 4)"
     );
 }
+
+#[tokio::test]
+async fn clear_dates_refuses_a_board_past_its_read_bound_before_any_write() {
+    let server = MockServer::start().await;
+    workspaces(&server, &[WS]).await;
+    projects(&server).await;
+    get(
+        &server,
+        "/api/task/tasks/p-web",
+        json!({
+            "data": {"id": "p-web", "columns": [
+                {"id": "backlog", "slug": "backlog", "name": "Backlog", "isFinal": false,
+                 "tasks": [dated("t1", 1, "backlog", true, true)]}
+            ]},
+            "pagination": {"total": 10_001, "page": 1, "pageSize": 100, "totalPages": 101}
+        }),
+    )
+    .await;
+    let err = ops::clear_dates(&client(&server), "WEB", false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "WEB holds 101 pages of 100 cards, more than the 100 clear-dates reads"
+    );
+    assert!(write_requests(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn unserved_says_when_a_board_has_no_work_in_progress_column() {
+    let server = MockServer::start().await;
+    workspaces(&server, &[WS]).await;
+    Mock::given(method("GET"))
+        .and(path("/api/project"))
+        .and(query_param("workspaceId", WS))
+        .respond_with(ok_json(json!([
+            {"id": "p-web", "name": "Web", "slug": "WEB", "description": "- Epic label: epic"}
+        ])))
+        .mount(&server)
+        .await;
+    get(
+        &server,
+        "/api/column/p-web",
+        json!([
+            {"id": "c0", "slug": "open", "name": "Open", "isFinal": false},
+            {"id": "c1", "slug": "closed", "name": "Closed", "isFinal": true}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        unserved(&server, &["WEB"]).await,
+        "WEB\tproject has no work-in-progress column: name one in its description with \"Work in progress: <column>\""
+    );
+}
