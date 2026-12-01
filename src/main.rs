@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 
-use kaneo_workflow_mcp::{api::KaneoClient, goals, server::KaneoServer};
+use kaneo_workflow_mcp::{api::KaneoClient, goals, ops, server::KaneoServer};
 use rmcp::{ServiceExt, transport::stdio};
 
 fn env(name: &str) -> Result<String, String> {
@@ -23,12 +23,12 @@ const HELP: &str = concat!(
     "Speaks MCP over stdio; an MCP client starts it. Configuration is the environment:\n",
     "  KANEO_API_URL         the Kaneo instance, like https://kaneo.example.com (required)\n",
     "  KANEO_API_KEY         an API key of that instance (required)\n",
-    "  KANEO_SPRINT_PROJECT  slug of the project holding sprint cards (optional)\n",
     "\n",
     "Commands:\n",
-    "  unserved <SLUG>...  print the Sprint and in-progress cards of those boards that\n",
-    "                      break the goal model, one `<ticket>\\t<problem>` line each;\n",
-    "                      needs KANEO_SPRINT_PROJECT\n",
+    "  unserved <SLUG>...              print the in-progress cards of those boards that serve\n",
+    "                                  no epic in progress, one `<ticket>\\t<problem>` line each\n",
+    "  clear-dates <SLUG> [--dry-run]  clear start and due on every card of that board, Backlog\n",
+    "                                  and archived included; prints the count and the tickets\n",
     "\n",
     "Options:\n",
     "  -V, --version  print the version\n",
@@ -50,6 +50,16 @@ async fn main() -> ExitCode {
         Some("unserved") => {
             let boards: Vec<String> = std::env::args().skip(2).collect();
             return report(unserved(&boards).await);
+        }
+        Some("clear-dates") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return match clear_dates_args(&rest) {
+                Ok((slug, dry_run)) => report(clear_dates(slug, dry_run).await),
+                Err(e) => {
+                    eprintln!("{}: {e}; see --help", env!("CARGO_PKG_NAME"));
+                    ExitCode::from(2)
+                }
+            };
         }
         Some(other) => {
             eprintln!(
@@ -74,15 +84,17 @@ fn report(outcome: Result<(), String>) -> ExitCode {
     }
 }
 
+fn client() -> Result<KaneoClient, String> {
+    KaneoClient::new(&env("KANEO_API_URL")?, env("KANEO_API_KEY")?).map_err(|e| e.to_string())
+}
+
 /// The hook's check: the same walk and bounds as the tools, run once.
 async fn unserved(boards: &[String]) -> Result<(), String> {
     if boards.is_empty() {
         return Err("unserved needs at least one board slug".to_owned());
     }
-    let api = KaneoClient::new(&env("KANEO_API_URL")?, env("KANEO_API_KEY")?)
-        .map_err(|e| e.to_string())?;
-    let sprint = env("KANEO_SPRINT_PROJECT")?;
-    let lines = goals::unserved(&api, sprint.trim(), boards)
+    let api = client()?;
+    let lines = goals::unserved(&api, boards)
         .await
         .map_err(|e| e.to_string())?;
     if !lines.is_empty() {
@@ -91,14 +103,34 @@ async fn unserved(boards: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// One board slug and an optional `--dry-run`, in either order; anything
+/// else is refused before the first request.
+fn clear_dates_args(args: &[String]) -> Result<(&str, bool), String> {
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let rest: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--dry-run")
+        .collect();
+    match rest.as_slice() {
+        [slug] if !slug.starts_with('-') && !slug.trim().is_empty() => Ok((slug, dry_run)),
+        _ => Err("clear-dates takes one board slug and an optional --dry-run".to_owned()),
+    }
+}
+
+/// The 2.0 migration: cards keep no dates, so the ones a board still has go.
+async fn clear_dates(slug: &str, dry_run: bool) -> Result<(), String> {
+    let api = client()?;
+    let done = ops::clear_dates(&api, slug, dry_run)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("{done}");
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
-    let (url, key) = (env("KANEO_API_URL")?, env("KANEO_API_KEY")?);
-    let sprint = std::env::var("KANEO_SPRINT_PROJECT")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let api = KaneoClient::new(&url, key).map_err(|e| e.to_string())?;
-    let service = KaneoServer::new(api, sprint)
+    let api = client()?;
+    let service = KaneoServer::new(api)
         .serve(stdio())
         .await
         .map_err(|e| format!("MCP handshake failed: {e}"))?;

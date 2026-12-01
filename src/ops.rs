@@ -106,14 +106,16 @@ pub struct Start<'a> {
     pub plan: &'a str,
     /// A card the started card serves: an epic, or a card directly under one.
     pub serves: Option<&'a str>,
-    /// The project holding the sprint cards, when the boards run sprints.
-    pub sprint_slug: Option<&'a str>,
 }
 
 /// Every check runs before the first write, and every lifecycle write posts
 /// its comment before it moves the card: a failed move leaves the record and
 /// an error, never a silent move. A `serves` link is written first; a retry
 /// finds it and does not write it twice.
+///
+/// On a board with the epic line, an epic is the board's goal rather than
+/// work: it is exempt from the cap and does not count against it, and only
+/// one may be in progress at a time.
 pub async fn start_card(
     api: &KaneoClient,
     now: DateTime<Utc>,
@@ -128,24 +130,30 @@ pub async fn start_card(
     let active =
         workflow::active_column(&columns, description)?.ok_or(RuleError::NoActiveColumn)?;
     let cap = workflow::cap_rule(&columns, description, Some(active))?;
+    let epics = workflow::epics_checked(description)?;
     // A card already in progress is being taken over: it adds nothing to the
-    // column, so the cap does not apply even when the column is over it.
+    // column, so neither the cap nor the one-goal rule applies.
     if task.status != active.slug {
-        // One page of 100 is enough: any cap below 100 is already reached.
-        let held = api.tasks(&project.id, Some(&active.slug), 1).await?;
-        let held: Vec<String> = held
-            .data
-            .columns
-            .iter()
-            .filter(|c| c.slug == active.slug)
-            .flat_map(|c| &c.tasks)
-            .map(|t| format!("{}-{}", ticket.slug, t.number))
-            .collect();
-        workflow::check_cap(&active.name, cap, &held)?;
+        let is_epic =
+            epics && workflow::has_label(&api.task_labels(&task.id).await?, workflow::EPIC_LABEL);
+        let held = goals::column_cards(api, &project.id, &active.slug).await?;
+        let (held_epics, held_work): (Vec<&Task>, Vec<&Task>) =
+            held.iter().partition(|t| epics && goals::listed_epic(t));
+        let tickets = |cards: &[&Task]| -> Vec<String> {
+            cards
+                .iter()
+                .map(|t| format!("{}-{}", ticket.slug, t.number))
+                .collect()
+        };
+        if is_epic {
+            workflow::check_one_epic(&active.name, &tickets(&held_epics))?;
+        } else {
+            workflow::check_cap(&active.name, cap, &tickets(&held_work))?;
+        }
     }
-    let mut reads = goals::Reads::default();
-    let goal = match s.serves {
+    let link = match s.serves {
         Some(raw) => {
+            let mut reads = goals::Reads::default();
             let child = Some((&ticket, task.id.as_str()));
             let goal = goals::served(
                 api,
@@ -157,40 +165,17 @@ pub async fn start_card(
                 child,
             )
             .await?;
-            let link = subtask_to_write(api, &goal, &ticket, &task.id).await?;
-            Some((goal.task.id, link))
+            subtask_to_write(api, &goal, &ticket, &task.id).await?
         }
         None => None,
     };
-    let goal_id = goal.as_ref().map(|(id, _)| id.as_str());
-    // Work started from Sprint is planned, so it should serve a sprint goal.
-    // Work started from anywhere else is unplanned by the board's rule, and
-    // only an epic is wrong to start.
-    let note = match (
-        workflow::epics_checked(description),
-        task.status == workflow::SPRINT,
-    ) {
-        (Ok(false), _) => String::new(),
-        (Err(e), _) => render::check_failed(e),
-        // The workspace is read only here: a check never refuses the start.
-        (Ok(true), true) => match workspace_of(&task) {
-            Ok(ws) => {
-                goals::sprint_notes(api, &mut reads, &task.id, goal_id, ws, s.sprint_slug).await
-            }
-            Err(e) => render::check_failed(e),
-        },
-        (Ok(true), false) => goals::epic_note(api, &mut reads, &task.id).await,
-    };
-    if let Some((_, Some(parent))) = goal {
+    if let Some(parent) = link {
         api.create_relation(&parent, &task.id, "subtask").await?;
     }
     api.post_comment(&task.id, &workflow::start_comment(now, session, plan))
         .await?;
     api.set_status(&task.id, &active.slug).await?;
-    Ok(format!(
-        "{}{note}",
-        render::moved(&ticket.to_string(), &active.slug)
-    ))
+    Ok(render::moved(&ticket.to_string(), &active.slug))
 }
 
 /// The parent id to link `child` under, or `None` when that subtask link is
@@ -225,13 +210,12 @@ pub struct Pause<'a> {
     pub state: &'a str,
     pub next_step: &'a str,
     pub needs_decision: bool,
-    /// The project holding the sprint cards, when the board runs sprints.
-    pub sprint_slug: Option<&'a str>,
 }
 
-/// PAUSE, then out of the work-in-progress column to wherever the board rule
-/// sends it. A card that waits on a decision also gets `operator-decision`,
-/// so the wait is visible. The result names the destination.
+/// PAUSE, then out of the work-in-progress column to Backlog, or the board's
+/// intake column when it has no Backlog. A card that waits on a decision also
+/// gets `operator-decision`, so the wait is visible. The result names the
+/// destination.
 pub async fn pause_card(
     api: &KaneoClient,
     now: DateTime<Utc>,
@@ -242,40 +226,13 @@ pub async fn pause_card(
     let next = workflow::required("next_step", p.next_step)?;
     let Card { ticket, task } = card(api, p.ticket).await?;
     let workspace = workspace_of(&task)?;
-    let projects = api.projects(workspace).await?;
-    let columns = api.columns(&task.project_id).await?;
-    // A miss must not read as "no intake line": that error would blame the board.
-    let description = projects
-        .iter()
-        .find(|pr| pr.id == task.project_id)
-        .ok_or_else(|| {
-            OpError::NotFound(format!(
-                "project {} is missing from its workspace's project list",
-                task.project_id
-            ))
-        })?
-        .description
-        .as_deref()
-        .unwrap_or("");
+    let project = api.project(&task.project_id).await?;
+    let description = project.description.as_deref().unwrap_or("");
+    let columns = api.columns(&project.id).await?;
     let active =
         workflow::active_column(&columns, description)?.ok_or(RuleError::NoActiveColumn)?;
     workflow::check_in_progress(&ticket.to_string(), &task.status, active)?;
-    let sprint_project = p.sprint_slug.and_then(|slug| {
-        projects
-            .iter()
-            .find(|pr| pr.slug.eq_ignore_ascii_case(slug))
-    });
-    // Without a sprints project the rule never reads the card's links.
-    let relations = match sprint_project {
-        Some(_) => api.relations(&task.id).await?,
-        None => Vec::new(),
-    };
-    let rule = workflow::pause_destination(
-        &relations,
-        &task.id,
-        sprint_project.map(|pr| pr.id.as_str()),
-    );
-    let destination = workflow::pause_column(&columns, rule, description, Some(&active.slug))?
+    let destination = workflow::pause_column(&columns, description, Some(&active.slug))?
         .slug
         .clone();
     let label_id = if p.needs_decision {
@@ -418,6 +375,9 @@ pub async fn board_digest(
         slug: &active.slug,
         name: &active.name,
         cap,
+        // A malformed epic line is project_info's to report; the digest
+        // still reads, counting every card.
+        epics_exempt: workflow::epics_checked(description).unwrap_or(false),
     });
     let mut out = render::board_digest(&project.slug, &project.name, &columns, wip, with_backlog);
     if first.pagination.total_pages > MAX_PAGES {
@@ -491,12 +451,8 @@ pub struct NewCard<'a> {
     pub priority: Option<&'a str>,
     /// Slug or name; the project's stated intake column when absent.
     pub column: Option<&'a str>,
-    pub start: Option<&'a str>,
-    pub due: Option<&'a str>,
     /// A card the new card serves: an epic, or a card directly under one.
     pub serves: Option<&'a str>,
-    /// The project holding the sprint cards, when the boards run sprints.
-    pub sprint_slug: Option<&'a str>,
 }
 
 /// Files a card where the board says new cards go, unless told otherwise,
@@ -505,9 +461,6 @@ pub struct NewCard<'a> {
 pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpError> {
     let title = workflow::required("title", c.title)?;
     let priority = workflow::priority(c.priority.unwrap_or("no-priority"))?;
-    let start = c.start.map(|d| workflow::date("start", d)).transpose()?;
-    let due = c.due.map(|d| workflow::date("due", d)).transpose()?;
-    workflow::check_date_order(start.as_deref(), due.as_deref())?;
     let (ws, project) = project_by_slug(api, c.project).await?;
     let description = project.description.as_deref().unwrap_or("");
     let columns = api.columns(&project.id).await?;
@@ -524,23 +477,12 @@ pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpE
         }
         None => None,
     };
-    let note = if column.slug == workflow::SPRINT {
-        new_card_notes(api, &ws, description, goal.is_some(), c.sprint_slug).await
-    } else {
-        String::new()
-    };
-    let mut body = json!({
+    let body = json!({
         "title": title,
         "description": c.description.unwrap_or("").trim(),
         "priority": priority,
         "status": column.slug,
     });
-    if let Some(start) = start {
-        body["startDate"] = json!(start);
-    }
-    if let Some(due) = due {
-        body["dueDate"] = json!(due);
-    }
     let created = api.create_task(&project.id, body).await?;
     let ticket = ticket_of(&project.slug, created.number, &created.id);
     if let Some(goal) = goal {
@@ -552,34 +494,7 @@ pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpE
                 source: Box::new(e.into()),
             })?;
     }
-    Ok(format!("{}{note}", render::ok(&ticket)))
-}
-
-/// What filing into Sprint answers. A new card has no links: it is in no
-/// sprint, and without serves it reaches no epic, so the notes cost at most
-/// the read that finds the sprints project.
-async fn new_card_notes(
-    api: &KaneoClient,
-    workspace: &str,
-    description: &str,
-    serves: bool,
-    sprint_slug: Option<&str>,
-) -> String {
-    match workflow::epics_checked(description) {
-        Ok(false) => return String::new(),
-        Err(e) => return render::check_failed(e),
-        Ok(true) => {}
-    }
-    let mut found = Vec::new();
-    match goals::sprint_board(api, workspace, sprint_slug).await {
-        Ok(Some(_)) => found.push(goals::Finding::NotLinked),
-        Ok(None) => {}
-        Err(e) => return render::check_failed(e),
-    }
-    if !serves {
-        found.push(goals::Finding::NoEpic);
-    }
-    render::notes(&found)
+    Ok(render::ok(&ticket))
 }
 
 /// The relation between two cards of that kind, read from `from`'s side:
@@ -611,15 +526,12 @@ async fn pair(api: &KaneoClient, a: &str, b: &str) -> Result<(Card, Card), OpErr
 }
 
 /// `ticket blocks other`, `ticket is the parent of other` (subtask), or
-/// `related`. An existing link answers its id without a second write. A new
-/// `related` link to an open sprint card puts the other card in the sprint,
-/// so it is checked as planned work.
+/// `related`. An existing link answers its id without a second write.
 pub async fn link(
     api: &KaneoClient,
     ticket: &str,
     kind: &str,
     other: &str,
-    sprint_slug: Option<&str>,
 ) -> Result<String, OpError> {
     let kind = workflow::relation_kind(kind)?;
     let (from, to) = pair(api, ticket, other).await?;
@@ -640,41 +552,7 @@ pub async fn link(
     }
     api.create_relation(&from.task.id, &to.task.id, kind)
         .await?;
-    let note = match (kind, sprint_slug) {
-        ("related", Some(slug)) => joined_note(api, &from, &to, slug).await,
-        _ => String::new(),
-    };
-    Ok(format!("{answer}{note}"))
-}
-
-/// The notes for a card just linked to a sprint card, read after the link so
-/// the check sees it. Neither side on the sprints project, a closed sprint
-/// card, or the card's board without the epic line, means no check.
-async fn joined_note(api: &KaneoClient, a: &Card, b: &Card, sprint_slug: &str) -> String {
-    let checked = async {
-        let workspace = workspace_of(&a.task)?;
-        let Some(sprint) = goals::sprint_board(api, workspace, Some(sprint_slug)).await? else {
-            return Ok(String::new());
-        };
-        let on_sprint = |c: &Card| c.task.project_id == sprint.id;
-        let (card, sprint_card) = match (on_sprint(a), on_sprint(b)) {
-            (true, false) => (b, a),
-            (false, true) => (a, b),
-            _ => return Ok(String::new()),
-        };
-        // A link to a past sprint records history, not planned work.
-        if goals::closed(api, &sprint_card.task).await? {
-            return Ok(String::new());
-        }
-        let project = api.project(&card.task.project_id).await?;
-        if !workflow::epics_checked(project.description.as_deref().unwrap_or(""))? {
-            return Ok(String::new());
-        }
-        let mut reads = goals::Reads::default();
-        let found = goals::findings(api, &mut reads, &card.task.id, None, Some(&sprint)).await?;
-        Ok::<_, OpError>(render::notes(&found))
-    };
-    checked.await.unwrap_or_else(render::check_failed)
+    Ok(answer)
 }
 
 pub async fn unlink(
@@ -697,30 +575,21 @@ pub async fn unlink(
     Ok(render::ok(&format!("{} {kind} {}", from.ticket, to.ticket)))
 }
 
-/// Any subset of a card's fields. Dates and the assignee take `none` to clear.
+/// Any subset of a card's fields. The assignee takes `none` to clear.
 #[derive(Default)]
 pub struct CardEdit<'a> {
     pub title: Option<&'a str>,
     pub description: Option<&'a str>,
     pub priority: Option<&'a str>,
-    pub start: Option<&'a str>,
-    pub due: Option<&'a str>,
     /// A workspace member's name.
     pub assignee: Option<&'a str>,
 }
 
 impl CardEdit<'_> {
     fn is_empty(&self) -> bool {
-        [
-            self.title,
-            self.description,
-            self.priority,
-            self.start,
-            self.due,
-            self.assignee,
-        ]
-        .iter()
-        .all(Option::is_none)
+        [self.title, self.description, self.priority, self.assignee]
+            .iter()
+            .all(Option::is_none)
     }
 }
 
@@ -753,26 +622,18 @@ struct Resolved {
     title: Option<String>,
     description: Option<String>,
     priority: Option<&'static str>,
-    start: Option<Option<String>>,
-    due: Option<Option<String>>,
     user: Option<Option<String>>,
 }
 
-fn resolve_dates(
-    field: &'static str,
-    raw: Option<&str>,
-) -> Result<Option<Option<String>>, RuleError> {
-    clearable(raw)
-        .map(|v| v.map(|d| workflow::date(field, d)).transpose())
-        .transpose()
-}
-
-/// The whole card for Kaneo's replacing PUT, which only a start-date edit
-/// needs (there is no start-date route). It still sends the status and
-/// position read a moment ago, so a move landing in between is undone: a
-/// narrow race, declared rather than closed, since Kaneo offers no
-/// compare-and-set. The description is left out unless edited, which Kaneo
-/// reads as "keep it".
+/// The whole card for Kaneo's replacing PUT, without its dates: Kaneo stores
+/// a date the PUT leaves out as none, so this clears them. Cards carry no
+/// dates since 2.0, and a card that still has one loses it here.
+///
+/// It sends the status and position read a moment ago, so a move landing in
+/// between is undone: a narrow race, declared rather than closed, since Kaneo
+/// offers no compare-and-set. The description is left out unless edited,
+/// which Kaneo reads as "keep it", and the assignee is sent back, since Kaneo
+/// reads a missing one as "unassign".
 fn task_update_body(task: &Task, r: &Resolved) -> Result<Value, OpError> {
     let position = task
         .position
@@ -793,17 +654,15 @@ fn task_update_body(task: &Task, r: &Resolved) -> Result<Value, OpError> {
     if let Some(description) = &r.description {
         body.insert("description".into(), json!(description));
     }
-    let fields = [
-        ("startDate", &r.start, &task.start_date),
-        ("dueDate", &r.due, &task.due_date),
-        ("userId", &r.user, &task.user_id),
-    ];
-    for (key, edited, current) in fields {
-        if let Some(value) = edited.as_ref().unwrap_or(current) {
-            body.insert(key.into(), json!(value));
-        }
+    if let Some(user) = r.user.as_ref().unwrap_or(&task.user_id) {
+        body.insert("userId".into(), json!(user));
     }
     Ok(Value::Object(body))
+}
+
+/// Whether a card still carries a date from before 2.0.
+fn dated(task: &Task) -> bool {
+    task.start_date.is_some() || task.due_date.is_some()
 }
 
 /// One single-field write per edited field, in a fixed order. A failure part
@@ -822,11 +681,6 @@ async fn apply_fields(api: &KaneoClient, task_id: &str, r: &Resolved) -> Result<
     }
     if let Some(priority) = r.priority {
         writes.push(("priority", "priority", json!({ "priority": priority })));
-    }
-    if let Some(due) = &r.due {
-        // No dueDate clears it.
-        let body = due.as_ref().map_or(json!({}), |d| json!({ "dueDate": d }));
-        writes.push(("due", "due-date", body));
     }
     if let Some(user) = &r.user {
         writes.push(("assignee", "assignee", json!({ "userId": user })));
@@ -862,20 +716,9 @@ pub async fn edit_card(
             .transpose()?,
         description: edit.description.map(|d| d.trim().to_owned()),
         priority: edit.priority.map(workflow::priority).transpose()?,
-        start: resolve_dates("start", edit.start)?,
-        due: resolve_dates("due", edit.due)?,
         user: None,
     };
     let Card { ticket, task } = card(api, raw).await?;
-    let start = r
-        .start
-        .as_ref()
-        .map_or(task.start_date.as_deref(), Option::as_deref);
-    let due = r
-        .due
-        .as_ref()
-        .map_or(task.due_date.as_deref(), Option::as_deref);
-    workflow::check_date_order(start, due)?;
     r.user = match clearable(edit.assignee) {
         Some(Some(name)) => Some(Some(member_id(
             &api.members(workspace_of(&task)?).await?,
@@ -884,7 +727,9 @@ pub async fn edit_card(
         Some(None) => Some(None),
         None => None,
     };
-    if r.start.is_some() {
+    // A dated card is written whole, which drops its dates; any other card
+    // takes the single-field routes, which race with nothing.
+    if dated(&task) {
         let body = task_update_body(&task, &r)?;
         api.update_task(&task.id, body).await?;
     } else {
@@ -903,7 +748,6 @@ pub async fn move_card(
     raw: &str,
     column: &str,
     project: Option<&str>,
-    sprint_slug: Option<&str>,
 ) -> Result<String, OpError> {
     let wanted = workflow::required("column", column)?;
     let Card { ticket, task } = card(api, raw).await?;
@@ -918,14 +762,10 @@ pub async fn move_card(
     let Some(slug) = elsewhere else {
         let to = workflow::resolve_column(&here_columns, wanted)?;
         workflow::check_enter(to, here_active)?;
-        let note = into_sprint_note(api, &task, to, here.description.as_deref(), sprint_slug).await;
         if to.slug != task.status {
             api.set_status(&task.id, &to.slug).await?;
         }
-        return Ok(format!(
-            "{}{note}",
-            render::moved(&ticket.to_string(), &to.slug)
-        ));
+        return Ok(render::moved(&ticket.to_string(), &to.slug));
     };
     let (ws, dest) = project_by_slug(api, slug).await?;
     if ws != workspace_of(&task)? {
@@ -935,40 +775,13 @@ pub async fn move_card(
     let to = workflow::resolve_column(&columns, wanted)?;
     let active = workflow::active_column(&columns, dest.description.as_deref().unwrap_or(""))?;
     workflow::check_enter(to, active)?;
-    let note = into_sprint_note(api, &task, to, dest.description.as_deref(), sprint_slug).await;
     let moved = api.move_task(&task.id, &dest.id, &to.slug).await?;
     let mut out = render::moved(&ticket_of(&dest.slug, moved.number, &moved.id), &to.slug);
-    out.push_str(&note);
     // Kaneo unassigns a card whose assignee cannot reach the new project.
     if task.user_id.is_some() && moved.user_id.is_none() {
         out.push_str(" · unassigned");
     }
     Ok(out)
-}
-
-/// A card pulled into Sprint is planned work, so it should serve a goal of
-/// the sprint: the notes when the destination board turned the checks on.
-async fn into_sprint_note(
-    api: &KaneoClient,
-    task: &Task,
-    to: &crate::model::Column,
-    description: Option<&str>,
-    sprint_slug: Option<&str>,
-) -> String {
-    if to.slug != workflow::SPRINT {
-        return String::new();
-    }
-    match workflow::epics_checked(description.unwrap_or("")) {
-        Ok(false) => String::new(),
-        Err(e) => render::check_failed(e),
-        Ok(true) => match workspace_of(task) {
-            Ok(ws) => {
-                let mut reads = goals::Reads::default();
-                goals::sprint_notes(api, &mut reads, &task.id, None, ws, sprint_slug).await
-            }
-            Err(e) => render::check_failed(e),
-        },
-    }
 }
 
 /// The comment, checked to belong to the card, so an id from one card's
@@ -1115,4 +928,55 @@ pub async fn projects(api: &KaneoClient) -> Result<String, OpError> {
         out.push((name, projects, labels));
     }
     Ok(render::projects(&out))
+}
+
+/// Clears start and due on every card of a board, Backlog and archived
+/// included: a one-time migration to 2.0, which keeps no dates. The task list
+/// finds the dated cards; each is read whole before it is written, since the
+/// only write that clears a start date replaces the whole card. Cards with no
+/// date are left alone, so a second run finds nothing to do.
+pub async fn clear_dates(api: &KaneoClient, slug: &str, dry_run: bool) -> Result<String, OpError> {
+    let (_, project) = project_by_slug(api, slug).await?;
+    let mut dated_cards = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let read = api.tasks(&project.id, None, page).await?;
+        let data = read.data;
+        let cards = data
+            .columns
+            .into_iter()
+            .flat_map(|c| c.tasks)
+            .chain(data.planned_tasks)
+            .chain(data.archived_tasks);
+        dated_cards.extend(cards.filter(dated));
+        if page >= read.pagination.total_pages {
+            break;
+        }
+    }
+    let tickets: Vec<String> = dated_cards
+        .iter()
+        .map(|t| format!("{}-{}", project.slug, t.number))
+        .collect();
+    if !dry_run {
+        let keep = Resolved {
+            title: None,
+            description: None,
+            priority: None,
+            user: None,
+        };
+        for (done, ticket) in tickets.iter().enumerate() {
+            let cleared = async {
+                let task = api.task_by_ticket(ticket).await?;
+                api.update_task(&task.id, task_update_body(&task, &keep)?)
+                    .await?;
+                Ok::<_, OpError>(())
+            };
+            if let Err(e) = cleared.await {
+                return Err(OpError::Partial {
+                    applied: format!("cleared {done} of {}", tickets.len()),
+                    source: Box::new(e),
+                });
+            }
+        }
+    }
+    Ok(render::cleared_dates(&tickets, dry_run))
 }

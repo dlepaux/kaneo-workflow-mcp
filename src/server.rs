@@ -17,17 +17,14 @@ const INSTRUCTIONS: &str = "Kaneo boards with enforced workflow rules. Cards are
 
 pub struct KaneoServer {
     api: KaneoClient,
-    /// Slug of the project holding the sprint cards, when the boards run sprints.
-    sprint_slug: Option<String>,
     /// Built once: by default rmcp rebuilds the router and its schemas per call.
     tool_router: ToolRouter<Self>,
 }
 
 impl KaneoServer {
-    pub fn new(api: KaneoClient, sprint_slug: Option<String>) -> Self {
+    pub fn new(api: KaneoClient) -> Self {
         Self {
             api,
-            sprint_slug,
             tool_router: Self::tool_router(),
         }
     }
@@ -148,10 +145,6 @@ pub struct FileArgs {
     /// Column slug or name. Defaults to the column the project description
     /// names ("New cards go to: Backlog"). Never the work-in-progress or the final column.
     pub column: Option<String>,
-    /// 2026-11-01, or an RFC 3339 time.
-    pub start: Option<String>,
-    /// 2026-11-01, or an RFC 3339 time.
-    pub due: Option<String>,
     /// The goal this card serves, like ABC-3: an open epic, or a card directly
     /// under one. Links it as the new card's parent in the same call. Needs
     /// the board's "Epic label: epic" line.
@@ -175,10 +168,6 @@ pub struct EditArgs {
     pub description: Option<String>,
     /// no-priority, low, medium, high or urgent.
     pub priority: Option<String>,
-    /// 2026-11-01, an RFC 3339 time, or none to clear.
-    pub start: Option<String>,
-    /// 2026-11-01, an RFC 3339 time, or none to clear.
-    pub due: Option<String>,
     /// A workspace member's name, or none to unassign.
     pub assignee: Option<String>,
 }
@@ -186,7 +175,7 @@ pub struct EditArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct MoveArgs {
     pub ticket: String,
-    /// Column slug or name, like sprint or Backlog.
+    /// Column slug or name, like Backlog or To Do.
     pub column: String,
     /// Another project's slug, to move the card there (it gets a new ticket).
     pub project: Option<String>,
@@ -244,7 +233,7 @@ pub struct ProjectDescriptionArgs {
 #[tool_router]
 impl KaneoServer {
     #[tool(
-        description = "Read a card in one call: header (with the start and due dates), labels, relations, every DECISION comment, the newest comments and the description, in one call.",
+        description = "Read a card in one call: header, labels, relations, every DECISION comment, the newest comments and the description.",
         annotations(read_only_hint = true)
     )]
     async fn card_brief(&self, Parameters(a): Parameters<BriefArgs>) -> CallToolResult {
@@ -253,7 +242,7 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "Start a card: refuses when the work-in-progress column is at the project's cap, otherwise posts START and moves the card there. On a board with an \"Epic label: epic\" line, a card started from Sprint is checked as planned work, and its answer notes what is missing (see move_card); starting an epic notes \"· an epic is not pulled\". Pass serves to link the goal in the same call; after that answer the card is started, so link the goal with link (subtask, the goal as parent), not a second start_card."
+        description = "Start a card: refuses when the work-in-progress column is at the project's cap, otherwise posts START and moves the card there. On a board with an \"Epic label: epic\" line, an epic in that column is the board's goal: starting one ignores the cap and is refused while another epic is there, and epics there do not count against the cap. Pass serves to link the goal in the same call; after that answer the card is started, so link the goal with link (subtask, the goal as parent), not a second start_card."
     )]
     async fn start_card(&self, Parameters(a): Parameters<StartArgs>) -> CallToolResult {
         let start = Start {
@@ -261,13 +250,12 @@ impl KaneoServer {
             session: &a.session,
             plan: &a.plan,
             serves: a.serves.as_deref(),
-            sprint_slug: self.sprint_slug.as_deref(),
         };
         result(ops::start_card(&self.api, now(), &start).await)
     }
 
     #[tool(
-        description = "Pause a card that is in progress: posts PAUSE and moves it out of the work-in-progress column, to Sprint when sprints are configured and it is linked to an open sprint card, otherwise to Backlog. A board without that column gets its stated intake column, else its first open column."
+        description = "Pause a card that is in progress: posts PAUSE and moves it out of the work-in-progress column to Backlog. A board without that column gets its stated intake column, else its first open column."
     )]
     async fn pause_card(&self, Parameters(a): Parameters<PauseArgs>) -> CallToolResult {
         let pause = Pause {
@@ -276,7 +264,6 @@ impl KaneoServer {
             state: &a.state,
             next_step: &a.next_step,
             needs_decision: a.needs_decision,
-            sprint_slug: self.sprint_slug.as_deref(),
         };
         result(ops::pause_card(&self.api, now(), &pause).await)
     }
@@ -332,7 +319,7 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "File a new card in a project, in the column its description names for new cards unless told otherwise. Answers the new ticket. On a board with an \"Epic label: epic\" line, a card filed into Sprint answers with \"· not linked to an open sprint card\" when the boards run sprints, and \"· serves no epic\" without serves."
+        description = "File a new card in a project, in the column its description names for new cards unless told otherwise. Answers the new ticket."
     )]
     async fn file_card(&self, Parameters(a): Parameters<FileArgs>) -> CallToolResult {
         let card = NewCard {
@@ -341,20 +328,16 @@ impl KaneoServer {
             description: a.description.as_deref(),
             priority: a.priority.as_deref(),
             column: a.column.as_deref(),
-            start: a.start.as_deref(),
-            due: a.due.as_deref(),
             serves: a.serves.as_deref(),
-            sprint_slug: self.sprint_slug.as_deref(),
         };
         result(ops::file_card(&self.api, &card).await)
     }
 
     #[tool(
-        description = "Link two cards: blocks, subtask (ticket is the parent) or related. An existing link answers without a second write. A new related link to an open sprint card puts the other card in the sprint, and its answer notes what is missing (see move_card)."
+        description = "Link two cards: blocks, subtask (ticket is the parent) or related. An existing link answers without a second write."
     )]
     async fn link(&self, Parameters(a): Parameters<LinkArgs>) -> CallToolResult {
-        let sprint = self.sprint_slug.as_deref();
-        result(ops::link(&self.api, &a.ticket, &a.kind, &a.other, sprint).await)
+        result(ops::link(&self.api, &a.ticket, &a.kind, &a.other).await)
     }
 
     #[tool(description = "Remove the link of that kind from ticket to other.")]
@@ -363,35 +346,23 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "Edit any subset of a card's title, description, priority, start and due dates, and assignee. Dates and assignee take none to clear."
+        description = "Edit any subset of a card's title, description, priority and assignee. The assignee takes none to clear."
     )]
     async fn edit_card(&self, Parameters(a): Parameters<EditArgs>) -> CallToolResult {
         let edit = CardEdit {
             title: a.title.as_deref(),
             description: a.description.as_deref(),
             priority: a.priority.as_deref(),
-            start: a.start.as_deref(),
-            due: a.due.as_deref(),
             assignee: a.assignee.as_deref(),
         };
         result(ops::edit_card(&self.api, &a.ticket, &edit).await)
     }
 
     #[tool(
-        description = "Move a card to another column of its project, or to another project. The work-in-progress and the final column go through start_card, pause_card and close_card. On a board with an \"Epic label: epic\" line, a card moved into Sprint is planned work, and its answer notes what is missing: \"· not linked to an open sprint card\" (link it, related, to the sprint card), \"· serves no epic\" or \"· serves none of the sprint's epics (…)\" (link it under an epic the sprint's goals name: link, subtask, the goal as parent), \"· an epic is not pulled\" (pull its subtasks instead). \"· epic check failed: …\" means the check could not finish; the move stands either way."
+        description = "Move a card to another column of its project, or to another project. The work-in-progress and the final column go through start_card, pause_card and close_card."
     )]
     async fn move_card(&self, Parameters(a): Parameters<MoveArgs>) -> CallToolResult {
-        let sprint = self.sprint_slug.as_deref();
-        result(
-            ops::move_card(
-                &self.api,
-                &a.ticket,
-                &a.column,
-                a.project.as_deref(),
-                sprint,
-            )
-            .await,
-        )
+        result(ops::move_card(&self.api, &a.ticket, &a.column, a.project.as_deref()).await)
     }
 
     #[tool(

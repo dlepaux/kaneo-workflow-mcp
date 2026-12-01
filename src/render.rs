@@ -4,8 +4,6 @@
 
 use std::collections::HashMap;
 
-use crate::goals::Finding;
-
 use crate::model::{
     Activity, BoardColumn, Column, Comment, Label, Project, Relation, SearchHit, Task,
 };
@@ -86,12 +84,6 @@ pub fn card_brief(b: &Brief<'_>) -> String {
         t.status,
         t.priority.as_deref().unwrap_or("no-priority")
     );
-    if let Some(start) = &t.start_date {
-        out.push_str(&format!(" · start {}", day(start)));
-    }
-    if let Some(due) = &t.due_date {
-        out.push_str(&format!(" · due {}", day(due)));
-    }
     out.push_str(&format!("\nid {}", t.id));
     if let Some(who) = &t.assignee_name {
         out.push_str(&format!(" · assignee {who}"));
@@ -175,6 +167,9 @@ pub struct Wip<'a> {
     pub slug: &'a str,
     pub name: &'a str,
     pub cap: Option<u32>,
+    /// The board states the epic line, so an epic there is its goal and
+    /// does not count against the cap.
+    pub epics_exempt: bool,
 }
 
 /// Open columns list their cards; the final column and, unless asked, Backlog
@@ -191,12 +186,15 @@ pub fn board_digest(
         slug: active,
         name: active_name,
         cap: Some(cap),
+        epics_exempt,
     }) = wip
     {
-        let held = columns
-            .iter()
-            .find(|c| c.slug == active)
-            .map_or(0, |c| c.tasks.len());
+        let held = columns.iter().find(|c| c.slug == active).map_or(0, |c| {
+            c.tasks
+                .iter()
+                .filter(|t| !(epics_exempt && crate::goals::listed_epic(t)))
+                .count()
+        });
         out.push_str(&format!(" · {active_name} {held}/{cap}"));
     }
     for c in columns {
@@ -212,9 +210,6 @@ pub fn board_digest(
                 t.priority.as_deref().unwrap_or("-"),
                 t.title
             ));
-            if let Some(due) = &t.due_date {
-                out.push_str(&format!(" · due {}", day(due)));
-            }
             out.push_str(&task_labels(t));
         }
     }
@@ -274,9 +269,6 @@ pub fn card_list(l: &CardList<'_>) -> String {
         if let Some(created) = &t.created_at {
             out.push_str(&format!(" · created {}", day(created)));
         }
-        if let Some(due) = &t.due_date {
-            out.push_str(&format!(" · due {}", day(due)));
-        }
         out.push_str(&task_labels(t));
     }
     if l.tasks.is_empty() {
@@ -290,7 +282,7 @@ fn event_field<'a>(e: &'a Activity, key: &str) -> Option<&'a str> {
 }
 
 /// A card's history without its comments (card_brief has those), oldest
-/// first: status changes read `sprint → doing`, the rest name their kind.
+/// first: status changes read `backlog → doing`, the rest name their kind.
 pub fn activity(ticket: &str, entries: &[Activity]) -> String {
     let mut events: Vec<&Activity> = entries.iter().filter(|e| e.kind != "comment").collect();
     events.sort_by(|a, b| a.created_at.cmp(&b.created_at));
@@ -376,27 +368,16 @@ pub fn project_rules(description: &str, columns: &[Column]) -> String {
 /// What `unserved` says of a board whose epic checks are off.
 pub const EPICS_OFF: &str = "epic checks are off: no \"Epic label: epic\" line";
 
-/// One finding about planned work, as `unserved` prints it.
-pub fn finding(f: &Finding) -> String {
-    match f {
-        Finding::IsEpic => "an epic is not pulled".to_owned(),
-        Finding::NotLinked => "not linked to an open sprint card".to_owned(),
-        Finding::NoEpic => "serves no epic".to_owned(),
-        Finding::OffGoal(named) => {
-            format!("serves none of the sprint's epics ({})", named.join(", "))
-        }
+/// What `clear-dates` did, or would do on a dry run: the count, then the
+/// tickets.
+pub fn cleared_dates(tickets: &[String], dry_run: bool) -> String {
+    let verb = if dry_run { "would clear" } else { "cleared" };
+    let cards = if tickets.len() == 1 { "card" } else { "cards" };
+    let mut out = format!("{verb} dates on {} {cards}", tickets.len());
+    if !tickets.is_empty() {
+        out.push_str(&format!(": {}", tickets.join(", ")));
     }
-}
-
-/// What a write adds to its answer about planned work: the write went
-/// through, and the card still needs its goal or its sprint link.
-pub fn notes(found: &[Finding]) -> String {
-    found.iter().map(|f| format!(" · {}", finding(f))).collect()
-}
-
-/// What a write adds when the epic check could not finish: the write stands.
-pub fn check_failed(e: impl std::fmt::Display) -> String {
-    format!(" · epic check failed: {e}")
+    out
 }
 
 /// Every project the key sees, one line each, with each workspace's labels.
@@ -504,7 +485,7 @@ mod tests {
         });
         assert_eq!(
             out,
-            "WEB-58 Lean server · doing · high · due 2026-11-01\n\
+            "WEB-58 Lean server · doing · high\n\
              id t58 · labels Dev\n\n\
              ## Relations\n\
              blocks WEB-59 card 59 (sprint)\n\
@@ -574,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn brief_shows_the_start_date_before_the_due_date() {
+    fn brief_shows_no_dates_even_when_the_card_has_them() {
         let t = Task {
             start_date: Some("2026-11-04T21:32:00.000Z".into()),
             description: None,
@@ -591,10 +572,7 @@ mod tests {
             recent: 5,
             ids: false,
         };
-        assert_eq!(
-            card_brief(&b),
-            "WEB-58 Lean server · doing · high · start 2026-11-04 · due 2026-11-01\nid t58"
-        );
+        assert_eq!(card_brief(&b), "WEB-58 Lean server · doing · high\nid t58");
     }
 
     #[test]
@@ -608,11 +586,8 @@ mod tests {
             tasks: &tasks,
         });
         let lines: Vec<&str> = out.lines().collect();
-        assert!(
-            lines[1].ends_with("· due 2026-11-01 · labels operator-decision"),
-            "{out}"
-        );
-        assert!(lines[2].ends_with("· due 2026-11-01"), "{out}");
+        assert!(lines[1].ends_with("· labels operator-decision"), "{out}");
+        assert!(!out.contains("due"), "{out}");
     }
 
     #[test]
@@ -638,16 +613,53 @@ mod tests {
                 slug: "doing",
                 name: "Doing",
                 cap,
+                epics_exempt: false,
             })
         };
         assert_eq!(
             board_digest("WEB", "Web", &columns, wip(Some(3)), false),
-            "WEB Web · Doing 1/3\n\n## Backlog (1)\n\n## Doing (1)\nWEB-58 high Lean server · due 2026-11-01 · labels Dev, security\n\n## Done (2)"
+            "WEB Web · Doing 1/3\n\n## Backlog (1)\n\n## Doing (1)\nWEB-58 high Lean server · labels Dev, security\n\n## Done (2)"
         );
         // No cap stated: the header carries no count.
         assert!(board_digest("WEB", "Web", &columns, wip(None), false).starts_with("WEB Web\n\n"));
         let with_backlog = board_digest("WEB", "Web", &columns, None, true);
         assert!(with_backlog.starts_with("WEB Web\n\n## Backlog (1)\nWEB-58 high"));
+    }
+
+    #[test]
+    fn the_digest_counts_an_epic_against_the_cap_only_when_epics_are_off() {
+        let doing = vec![BoardColumn {
+            slug: "doing".into(),
+            name: "Doing".into(),
+            is_final: false,
+            tasks: vec![labelled(&["Epic"]), task()],
+        }];
+        let header = |epics_exempt| {
+            let wip = Wip {
+                slug: "doing",
+                name: "Doing",
+                cap: Some(2),
+                epics_exempt,
+            };
+            let out = board_digest("WEB", "Web", &doing, Some(wip), false);
+            out.lines().next().unwrap().to_owned()
+        };
+        assert_eq!(header(true), "WEB Web · Doing 1/2");
+        assert_eq!(header(false), "WEB Web · Doing 2/2");
+    }
+
+    #[test]
+    fn cleared_dates_prints_the_count_then_the_tickets() {
+        let two = ["WEB-1".to_owned(), "WEB-5".to_owned()];
+        assert_eq!(
+            cleared_dates(&two, false),
+            "cleared dates on 2 cards: WEB-1, WEB-5"
+        );
+        assert_eq!(
+            cleared_dates(&two[..1], true),
+            "would clear dates on 1 card: WEB-1"
+        );
+        assert_eq!(cleared_dates(&[], false), "cleared dates on 0 cards");
     }
 
     #[test]
