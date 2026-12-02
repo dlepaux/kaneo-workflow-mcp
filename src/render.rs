@@ -50,6 +50,8 @@ fn minute(iso: &str) -> String {
     iso.get(..16).unwrap_or(iso).replace('T', " ")
 }
 
+/// A stamped comment names its agent first, then the Kaneo account it wrote
+/// through: with one key shared by many agents, the account alone says little.
 fn comment_line(c: &Comment, with_id: bool) -> String {
     let who = c.user.as_ref().map_or("?", |u| u.name.as_str());
     let id = if with_id {
@@ -57,7 +59,15 @@ fn comment_line(c: &Comment, with_id: bool) -> String {
     } else {
         String::new()
     };
-    format!("[{} {who}{id}] {}", minute(&c.created_at), c.content.trim())
+    let (body, stamp) = crate::writer::split(&c.content);
+    let author = match stamp {
+        Some(s) => format!(
+            "{} (card {}, session {}) via {who}",
+            s.agent, s.card, s.session
+        ),
+        None => who.to_owned(),
+    };
+    format!("[{} {author}{id}] {}", minute(&c.created_at), body.trim())
 }
 
 pub struct Brief<'a> {
@@ -702,6 +712,37 @@ mod tests {
         });
         assert!(out.contains("\nid t58 · assignee Ana\n"), "{out}");
         assert!(out.ends_with("[2026-10-27 09:00 Ana · c-9] hello"), "{out}");
+    }
+
+    #[test]
+    fn brief_names_the_stamped_agent_before_the_account() {
+        let comments = vec![
+            comment(
+                "c1",
+                "2026-10-27T09:00:00.000Z",
+                "START 2026-10-27 09:00Z — RUNNER-WEB-7 — go\n\nStamp: agent=RUNNER-WEB-7 session=s-1 card=WEB-7",
+            ),
+            comment("c2", "2026-10-27T09:05:00.000Z", "unstamped"),
+        ];
+        let mut t = task();
+        t.description = None;
+        let out = card_brief(&Brief {
+            ticket: "WEB-58",
+            task: &t,
+            labels: &[],
+            relations: &[],
+            comments: &comments,
+            slugs: &Slugs::new(),
+            recent: 5,
+            ids: true,
+        });
+        assert!(
+            out.ends_with(
+                "[2026-10-27 09:00 RUNNER-WEB-7 (card WEB-7, session s-1) via Ana · c1] START 2026-10-27 09:00Z — RUNNER-WEB-7 — go\n\
+                 [2026-10-27 09:05 Ana · c2] unstamped"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

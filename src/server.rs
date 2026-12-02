@@ -95,7 +95,7 @@ pub struct DecideArgs {
     /// The choice made, as one sentence.
     pub choice: String,
     pub reasoning: String,
-    /// Who decided: the decider's words quoted, or the evidence when an agent decided alone. Kaneo credits every write to the API key's owner, so this is the only record of who decided.
+    /// Who decided: the decider's words quoted, or the evidence when an agent decided alone. Kaneo credits every write to the API key's owner, so this is the only record of who decided. Under a key that is not the operator's, a provenance naming the operator must quote their words.
     pub provenance: String,
     /// Any concern overruled.
     pub overruled: Option<String>,
@@ -295,7 +295,9 @@ impl KaneoServer {
         result(ops::board_digest(&self.api, &a.project, a.with_backlog).await)
     }
 
-    #[tool(description = "Post a plain comment on a card.")]
+    #[tool(
+        description = "Post a plain comment on a card. A READY is the operator's go: under any other key it is refused, so ask the operator to write it in Kaneo."
+    )]
     async fn comment(&self, Parameters(a): Parameters<CommentArgs>) -> CallToolResult {
         result(ops::comment(&self.api, &a.ticket, &a.text).await)
     }

@@ -2,6 +2,7 @@
 //! and verbs mirror @kaneo/mcp 0.1.12 (dist/tools/register.js) and the Kaneo
 //! API sources, so a Kaneo upgrade that breaks one breaks the other too.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, Url};
@@ -9,9 +10,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::model::{
-    Activity, Column, Comment, Created, CreatedTask, Label, Member, Moved, Project, Relation,
+    Activity, Column, Comment, Created, CreatedTask, Label, Me, Member, Moved, Project, Relation,
     SearchHit, SearchResults, Task, TaskPage, Workspace,
 };
+use crate::writer::Writer;
 
 /// Kaneo's own MCP server waits 10 s per request; an agent waits no longer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +41,10 @@ pub struct KaneoClient {
     http: reqwest::Client,
     base: Url,
     api_key: String,
+    /// Who writes through this client: the stamp on each comment and the
+    /// operator check. Without one, comments go out unstamped and nothing is
+    /// restricted; the server always sets one.
+    writer: Option<Arc<Writer>>,
 }
 
 impl std::fmt::Debug for KaneoClient {
@@ -89,7 +95,17 @@ impl KaneoClient {
             http,
             base,
             api_key,
+            writer: None,
         })
+    }
+
+    pub fn with_writer(mut self, writer: Writer) -> Self {
+        self.writer = Some(Arc::new(writer));
+        self
+    }
+
+    pub fn writer(&self) -> Option<&Writer> {
+        self.writer.as_deref()
     }
 
     /// Builds `<base>/api/<segments...>` with each segment percent-encoded, so an
@@ -150,6 +166,11 @@ impl KaneoClient {
         query: &[(&str, &str)],
     ) -> Result<T, ApiError> {
         self.call(Method::GET, segments, query, None).await
+    }
+
+    /// The user the API key belongs to.
+    pub async fn me(&self) -> Result<Me, ApiError> {
+        self.get(&["user", "me"], &[]).await
     }
 
     pub async fn workspaces(&self) -> Result<Vec<Workspace>, ApiError> {

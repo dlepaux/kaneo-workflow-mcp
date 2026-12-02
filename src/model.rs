@@ -141,6 +141,14 @@ pub struct Member {
     pub name: String,
 }
 
+/// The user an API key belongs to, reduced to what the operator check and
+/// `whoami` need. The email Kaneo also sends is dropped here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Me {
+    pub id: String,
+    pub name: String,
+}
+
 /// One entry of a card's history, newest first as Kaneo sends it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

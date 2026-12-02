@@ -9,6 +9,7 @@ use crate::goals;
 use crate::model::{BoardColumn, Member, Project, Relation, Task};
 use crate::render::{self, Brief, CardList, Slugs};
 use crate::workflow::{self, Decision, RuleError, Ticket};
+use crate::writer;
 
 /// 20 pages of 100 cards. A board past that is a different problem than a
 /// digest can solve, and the bound keeps one call under the key's rate limit.
@@ -70,6 +71,78 @@ pub(crate) async fn project_by_slug(
         }
     }
     Err(OpError::NotFound(format!("no project {slug}")))
+}
+
+/// Posts a comment with the writer's stamp as its last line.
+async fn post(api: &KaneoClient, task_id: &str, text: &str) -> Result<String, ApiError> {
+    match api.writer() {
+        Some(w) => {
+            api.post_comment(task_id, &writer::stamped(text, &w.stamp()))
+                .await
+        }
+        None => api.post_comment(task_id, text).await,
+    }
+}
+
+/// Whether the operator check restricts this key: an operator is configured
+/// and the key belongs to someone else. The key's user is read once; a failed
+/// read fails the write that needed it, and the next one reads again.
+async fn restricted(api: &KaneoClient) -> Result<bool, OpError> {
+    let Some(w) = api.writer() else {
+        return Ok(false);
+    };
+    let Some(operator) = w.operator() else {
+        return Ok(false);
+    };
+    let key_user = match w.key_user() {
+        Some(id) => id,
+        None => w.set_key_user(&api.me().await?.id),
+    };
+    Ok(key_user != operator)
+}
+
+/// The operator's name among the workspace's members, which is how comments
+/// name them.
+async fn operator_name(api: &KaneoClient, workspace: &str) -> Result<String, OpError> {
+    let operator = api.writer().and_then(|w| w.operator()).unwrap_or_default();
+    api.members(workspace)
+        .await?
+        .into_iter()
+        .find(|m| m.id == operator)
+        .map(|m| m.name)
+        .ok_or_else(|| {
+            OpError::NotFound(
+                "the operator (KANEO_OPERATOR_USER) is not a member of this workspace".to_owned(),
+            )
+        })
+}
+
+/// A READY written under a key that is not the operator's is refused before
+/// anything is written. This guards against an agent's mistake: anyone with
+/// the key can call Kaneo directly, so the check that acts on a READY must
+/// read its Kaneo actor.
+async fn refuse_ready(api: &KaneoClient, workspace: &str) -> Result<(), OpError> {
+    if !restricted(api).await? {
+        return Ok(());
+    }
+    let name = operator_name(api, workspace)
+        .await
+        .unwrap_or_else(|_| "the operator".to_owned());
+    Err(RuleError::ReadyIsOperators(name).into())
+}
+
+/// Under a key that is not the operator's, a provenance that names the
+/// operator must quote them.
+async fn check_decision(
+    api: &KaneoClient,
+    workspace: &str,
+    provenance: &str,
+) -> Result<(), OpError> {
+    if !restricted(api).await? {
+        return Ok(());
+    }
+    let name = operator_name(api, workspace).await?;
+    Ok(workflow::check_provenance(provenance, &name)?)
 }
 
 pub async fn card_brief(
@@ -175,8 +248,21 @@ pub async fn start_card(
     if let Some(parent) = link {
         api.create_relation(&parent, &task.id, "subtask").await?;
     }
-    api.post_comment(&task.id, &workflow::start_comment(now, session, plan))
-        .await?;
+    let text = workflow::start_comment(now, session, plan);
+    match api.writer() {
+        // An own start is stamped with the card it starts, and held from then.
+        Some(w) => {
+            let (stamp, own) = w.start_stamp(session, &ticket.to_string());
+            api.post_comment(&task.id, &writer::stamped(&text, &stamp))
+                .await?;
+            if own {
+                w.hold(&stamp);
+            }
+        }
+        None => {
+            api.post_comment(&task.id, &text).await?;
+        }
+    }
     api.set_status(&task.id, &active.slug).await?;
     Ok(render::moved(&ticket.to_string(), &active.slug))
 }
@@ -243,16 +329,25 @@ pub async fn pause_card(
     } else {
         None
     };
-    api.post_comment(
+    post(
+        api,
         &task.id,
         &workflow::pause_comment(now, session, state, next),
     )
     .await?;
+    release(api, &ticket);
     api.set_status(&task.id, &destination).await?;
     if let Some(label_id) = label_id {
         api.attach_label(&label_id, &task.id).await?;
     }
     Ok(render::moved(&ticket.to_string(), &destination))
+}
+
+/// A pause or close of the card this process holds ends the hold.
+fn release(api: &KaneoClient, ticket: &Ticket) {
+    if let Some(w) = api.writer() {
+        w.release(&ticket.to_string());
+    }
 }
 
 /// Evidence is the only way a card reaches the final column.
@@ -268,8 +363,13 @@ pub async fn close_card(
     let Card { ticket, task } = card(api, raw).await?;
     let columns = api.columns(&task.project_id).await?;
     let done = workflow::final_column(&columns)?;
-    api.post_comment(&task.id, &workflow::done_comment(now, session, evidence))
-        .await?;
+    post(
+        api,
+        &task.id,
+        &workflow::done_comment(now, session, evidence),
+    )
+    .await?;
+    release(api, &ticket);
     api.set_status(&task.id, done).await?;
     Ok(render::moved(&ticket.to_string(), done))
 }
@@ -288,19 +388,22 @@ pub async fn decide(
         covers: d.covers.map(str::trim).filter(|s| !s.is_empty()),
     };
     let Card { task, .. } = card(api, raw).await?;
-    let id = api
-        .post_comment(&task.id, &workflow::decision_comment(now, &decision))
-        .await?;
+    check_decision(api, workspace_of(&task)?, decision.provenance).await?;
+    let id = post(api, &task.id, &workflow::decision_comment(now, &decision)).await?;
     Ok(render::ok(&id))
 }
 
 /// Lifecycle and decision comments only go through their own tools, which
-/// apply the rules; a plain comment cannot impersonate one.
+/// apply the rules; a plain comment cannot impersonate one, and a READY is
+/// the operator's.
 pub async fn comment(api: &KaneoClient, raw: &str, text: &str) -> Result<String, OpError> {
     let text = workflow::required("text", text)?;
     workflow::plain_comment(text)?;
     let Card { task, .. } = card(api, raw).await?;
-    Ok(render::ok(&api.post_comment(&task.id, text).await?))
+    if workflow::is_ready_comment(text) {
+        refuse_ready(api, workspace_of(&task)?).await?;
+    }
+    Ok(render::ok(&post(api, &task.id, text).await?))
 }
 
 /// The workspace label (the row with no task), never a card's copy:
@@ -333,6 +436,9 @@ async fn workspace_label_id(
 pub async fn label(api: &KaneoClient, raw: &str, name: &str) -> Result<String, OpError> {
     let name = workflow::required("name", name)?;
     let Card { ticket, task } = card(api, raw).await?;
+    if workflow::is_ready_label(name) {
+        refuse_ready(api, workspace_of(&task)?).await?;
+    }
     let label_id = workspace_label_id(api, workspace_of(&task)?, name).await?;
     api.attach_label(&label_id, &task.id).await?;
     Ok(render::ok(&ticket.to_string()))
@@ -473,6 +579,9 @@ pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpE
         None => workflow::intake_column(&columns, description, active.map(|c| c.slug.as_str()))?,
     };
     workflow::check_enter(column, active)?;
+    if workflow::is_ready_column(column) {
+        refuse_ready(api, &ws).await?;
+    }
     let goal = match c.serves {
         Some(raw) => {
             let mut reads = goals::Reads::default();
@@ -765,6 +874,9 @@ pub async fn move_card(
     let Some(slug) = elsewhere else {
         let to = workflow::resolve_column(&here_columns, wanted)?;
         workflow::check_enter(to, here_active)?;
+        if workflow::is_ready_column(to) {
+            refuse_ready(api, workspace_of(&task)?).await?;
+        }
         if to.slug != task.status {
             api.set_status(&task.id, &to.slug).await?;
         }
@@ -778,6 +890,9 @@ pub async fn move_card(
     let to = workflow::resolve_column(&columns, wanted)?;
     let active = workflow::active_column(&columns, dest.description.as_deref().unwrap_or(""))?;
     workflow::check_enter(to, active)?;
+    if workflow::is_ready_column(to) {
+        refuse_ready(api, &ws).await?;
+    }
     let moved = api.move_task(&task.id, &dest.id, &to.slug).await?;
     let mut out = render::moved(&ticket_of(&dest.slug, moved.number, &moved.id), &to.slug);
     // Kaneo unassigns a card whose assignee cannot reach the new project.
@@ -788,21 +903,26 @@ pub async fn move_card(
 }
 
 /// The comment, checked to belong to the card, so an id from one card's
-/// brief cannot reach another card's comment.
+/// brief cannot reach another card's comment. Answers the card's workspace
+/// with it.
 async fn own_comment(
     api: &KaneoClient,
     raw: &str,
     comment_id: &str,
-) -> Result<crate::model::Comment, OpError> {
+) -> Result<(crate::model::Comment, String), OpError> {
     let comment_id = workflow::required("comment", comment_id)?;
     let Card { ticket, task } = card(api, raw).await?;
-    api.comments(&task.id)
+    let found = api
+        .comments(&task.id)
         .await?
         .into_iter()
         .find(|c| c.id == comment_id)
-        .ok_or_else(|| OpError::NotFound(format!("{ticket} has no comment {comment_id}")))
+        .ok_or_else(|| OpError::NotFound(format!("{ticket} has no comment {comment_id}")))?;
+    Ok((found, workspace_of(&task)?.to_owned()))
 }
 
+/// An edit is checked as a new write would be, and carries the editor's
+/// stamp in place of the one the comment had.
 pub async fn edit_comment(
     api: &KaneoClient,
     raw: &str,
@@ -810,9 +930,20 @@ pub async fn edit_comment(
     text: &str,
 ) -> Result<String, OpError> {
     let text = workflow::required("text", text)?;
-    let old = own_comment(api, raw, comment_id).await?;
+    let (old, workspace) = own_comment(api, raw, comment_id).await?;
     workflow::check_comment_edit(&old.content, text)?;
-    Ok(render::ok(&api.update_comment(&old.id, text).await?))
+    let (body, _) = writer::split(text);
+    if workflow::is_ready_comment(body) {
+        refuse_ready(api, &workspace).await?;
+    }
+    if workflow::comment_kind(body) == "DECISION" {
+        check_decision(api, &workspace, workflow::provenance_of(body)).await?;
+    }
+    let text = match api.writer() {
+        Some(w) => writer::stamped(text, &w.stamp()),
+        None => text.to_owned(),
+    };
+    Ok(render::ok(&api.update_comment(&old.id, &text).await?))
 }
 
 pub async fn delete_comment(
@@ -820,7 +951,7 @@ pub async fn delete_comment(
     raw: &str,
     comment_id: &str,
 ) -> Result<String, OpError> {
-    let old = own_comment(api, raw, comment_id).await?;
+    let (old, _) = own_comment(api, raw, comment_id).await?;
     workflow::check_comment_delete(&old.content)?;
     api.delete_comment(&old.id).await?;
     Ok(render::ok(&old.id))

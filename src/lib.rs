@@ -8,3 +8,4 @@ pub mod ops;
 pub mod render;
 pub mod server;
 pub mod workflow;
+pub mod writer;

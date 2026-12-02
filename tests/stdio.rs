@@ -6,10 +6,28 @@ use std::process::Stdio;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const BIN: &str = env!("CARGO_BIN_EXE_kaneo-workflow-mcp");
+
+/// What the writer reads from the environment. A test sets them itself, so a
+/// value set where the tests run never leaks into one.
+const WRITER_ENV: [&str; 5] = [
+    "KANEO_AGENT",
+    "KANEO_SESSION",
+    "KANEO_CARD",
+    "KANEO_OPERATOR_USER",
+    "KANEO_PRESENCE_DIR",
+];
+
+fn bin() -> Command {
+    let mut c = Command::new(BIN);
+    for var in WRITER_ENV {
+        c.env_remove(var);
+    }
+    c
+}
 
 struct Session {
     _child: Child,
@@ -19,7 +37,12 @@ struct Session {
 
 impl Session {
     fn spawn(url: &str) -> Self {
-        let mut child = Command::new(BIN)
+        Self::spawn_with(url, &[])
+    }
+
+    fn spawn_with(url: &str, env: &[(&str, &str)]) -> Self {
+        let mut child = bin()
+            .envs(env.iter().copied())
             .env("KANEO_API_URL", url)
             .env("KANEO_API_KEY", "test-key")
             .stdin(Stdio::piped())
@@ -262,7 +285,7 @@ async fn one_board() -> MockServer {
 }
 
 fn command(kaneo: &MockServer, args: &[&str]) -> Command {
-    let mut c = Command::new(BIN);
+    let mut c = bin();
     c.args(args)
         .env("KANEO_API_URL", format!("{}/api", kaneo.uri()))
         .env("KANEO_API_KEY", "test-key")
@@ -311,4 +334,57 @@ async fn unserved_runs_without_any_sprint_configuration() {
         String::from_utf8_lossy(&out.stdout),
         "WEB\tepic checks are off: no \"Epic label: epic\" line\n"
     );
+}
+
+#[tokio::test]
+async fn a_comment_carries_the_stamp_of_the_environment() {
+    let kaneo = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/task/by-ticket-id/WEB-58"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "t58", "title": "t", "number": 58, "status": "doing", "projectId": "p"
+        })))
+        .mount(&kaneo)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/comment/t58"))
+        .and(body_json(json!({
+            "content": "hello\n\nStamp: agent=RUNNER-WEB-58 session=s-1 card=WEB-58"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "c1"})))
+        .mount(&kaneo)
+        .await;
+
+    let mut s = Session::spawn_with(
+        &kaneo.uri(),
+        &[
+            ("KANEO_AGENT", "RUNNER-WEB-58"),
+            ("KANEO_SESSION", "s-1"),
+            ("KANEO_CARD", "WEB-58"),
+        ],
+    );
+    s.handshake().await;
+    let ok = s
+        .request(
+            2,
+            "tools/call",
+            json!({"name": "comment", "arguments": {"ticket": "WEB-58", "text": "hello"}}),
+        )
+        .await;
+    assert_eq!(ok["result"]["content"][0]["text"], "ok c1");
+}
+
+#[tokio::test]
+async fn whoami_prints_the_keys_user_id_and_name() {
+    let kaneo = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/user/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "u-1", "name": "Ana Ruiz", "email": "ana@example.com"
+        })))
+        .mount(&kaneo)
+        .await;
+    let out = command(&kaneo, &["whoami"]).output().await.unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "u-1\tAna Ruiz\n");
 }

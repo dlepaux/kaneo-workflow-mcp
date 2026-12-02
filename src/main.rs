@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 
-use kaneo_workflow_mcp::{api::KaneoClient, goals, ops, server::KaneoServer};
+use kaneo_workflow_mcp::{api::KaneoClient, goals, ops, server::KaneoServer, writer::Writer};
 use rmcp::{ServiceExt, transport::stdio};
 
 fn env(name: &str) -> Result<String, String> {
@@ -23,8 +23,13 @@ const HELP: &str = concat!(
     "Speaks MCP over stdio; an MCP client starts it. Configuration is the environment:\n",
     "  KANEO_API_URL         the Kaneo instance, like https://kaneo.example.com (required)\n",
     "  KANEO_API_KEY         an API key of that instance (required)\n",
+    "  KANEO_OPERATOR_USER   the operator's Kaneo user id: under any other key's user, a READY\n",
+    "                        and a DECISION crediting the operator without a quote are refused\n",
+    "  KANEO_AGENT, KANEO_SESSION, KANEO_CARD, KANEO_PRESENCE_DIR\n",
+    "                        where each comment's stamp line gets its agent, session and card\n",
     "\n",
     "Commands:\n",
+    "  whoami                          print the key's user, `<id>\\t<name>`\n",
     "  unserved <SLUG>...              print the in-progress cards of those boards that serve\n",
     "                                  no epic in progress, one `<ticket>\\t<problem>` line each\n",
     "  clear-dates <SLUG> [--dry-run]  clear start and due on every card of that board, Backlog\n",
@@ -47,6 +52,7 @@ async fn main() -> ExitCode {
             print!("{HELP}");
             return ExitCode::SUCCESS;
         }
+        Some("whoami") => return report(whoami().await),
         Some("unserved") => {
             let boards: Vec<String> = std::env::args().skip(2).collect();
             return report(unserved(&boards).await);
@@ -86,6 +92,38 @@ fn report(outcome: Result<(), String>) -> ExitCode {
 
 fn client() -> Result<KaneoClient, String> {
     KaneoClient::new(&env("KANEO_API_URL")?, env("KANEO_API_KEY")?).map_err(|e| e.to_string())
+}
+
+/// The id to put in KANEO_OPERATOR_USER, when run with the operator's key.
+async fn whoami() -> Result<(), String> {
+    let me = client()?.me().await.map_err(|e| e.to_string())?;
+    println!("{}\t{}", me.id, me.name);
+    Ok(())
+}
+
+/// Says once, on stderr, what the operator check will do: without an
+/// operator it restricts nothing. A failed read is not fatal; the first write
+/// that needs it reads again.
+async fn operator_check(api: &KaneoClient) {
+    let name = env!("CARGO_PKG_NAME");
+    let Some(w) = api.writer() else { return };
+    let Some(operator) = w.operator() else {
+        eprintln!(
+            "{name}: warning: KANEO_OPERATOR_USER is not set, so nothing is restricted: any key may write a READY"
+        );
+        return;
+    };
+    match api.me().await {
+        Ok(me) if w.set_key_user(&me.id) == operator => {
+            eprintln!("{name}: the key is the operator's: nothing is restricted");
+        }
+        Ok(_) => eprintln!(
+            "{name}: the key is not the operator's: a READY, and a DECISION crediting the operator without a quote, are refused"
+        ),
+        Err(e) => eprintln!(
+            "{name}: warning: could not read the key's user ({e}); the first guarded write reads it again"
+        ),
+    }
 }
 
 /// The hook's check: the same walk and bounds as the tools, run once.
@@ -129,7 +167,8 @@ async fn clear_dates(slug: &str, dry_run: bool) -> Result<(), String> {
 }
 
 async fn run() -> Result<(), String> {
-    let api = client()?;
+    let api = client()?.with_writer(Writer::from_env());
+    operator_check(&api).await;
     let service = KaneoServer::new(api)
         .serve(stdio())
         .await

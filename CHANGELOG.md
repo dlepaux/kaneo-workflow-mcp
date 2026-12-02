@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org) within the scope the README declares.
 
+## [Unreleased]
+
+Agents that share one API key are told apart, and the operator's calls stay the
+operator's. Every comment now ends with a stamp line, which changes the record comment
+formats the README declares public: a parser that reads a record to the end of the
+comment now meets the stamp, so the next release is a major one.
+
+### Added
+
+- A `Stamp: agent=<agent> session=<session> card=<card>` line ends every comment the
+  server writes. The agent and the session come from `KANEO_AGENT` and `KANEO_SESSION`,
+  then the presence state in `KANEO_PRESENCE_DIR`. The card comes from this process's own
+  latest `start_card` until it pauses or closes it, then the presence state, then
+  `KANEO_CARD`. A field none of them has is `unknown`, and an empty variable counts as
+  unset. An own start counts only for the agent that wrote it, never an unknown one. `card_brief` names the stamped
+  agent before the account.
+- `KANEO_OPERATOR_USER`: under a key that is not the operator's, a READY (comment, edit,
+  `ready` label, or a move or filing into a Ready column) is refused, and so is a
+  DECISION that credits the operator without quoting them.
+- `kaneo-workflow-mcp whoami` prints the key's user id and name.
+
+### Known gaps
+
+- Card edits (`edit_card`, `move_card`, labels, links) carry no stamp: Kaneo has nowhere
+  to put one.
+
 ## [2.0.0] - 2026-12-02
 
 Planning moves from sprints and dates to one goal per board: the epic in its

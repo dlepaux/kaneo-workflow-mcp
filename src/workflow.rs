@@ -138,6 +138,14 @@ pub enum RuleError {
         "{column} already holds the epic {held}, the board's goal: one goal at a time, so close or pause it first"
     )]
     SecondEpic { column: String, held: String },
+    #[error(
+        "a READY is {0}'s go alone, and this API key is not {0}'s (KANEO_OPERATOR_USER): nothing was written; ask {0} to write the READY in Kaneo themselves"
+    )]
+    ReadyIsOperators(String),
+    #[error(
+        "the provenance says {0} decided but quotes none of {0}'s words: quote them (\"...\" or a > line), or record the call as this session's own, with its evidence"
+    )]
+    UnquotedOperator(String),
 }
 
 /// A ticket such as `ABC-12`, split into project slug and card number.
@@ -525,6 +533,85 @@ pub fn check_one_epic(column: &str, held: &[String]) -> Result<(), RuleError> {
         column: column.to_owned(),
         held: held.join(", "),
     })
+}
+
+/// A READY is the operator's go: a comment whose first word is READY (after
+/// any Markdown emphasis or list marker), a card put in a column named Ready,
+/// or the label `ready`. Lower-case "ready" in prose is not one.
+pub fn is_ready_comment(text: &str) -> bool {
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "*_#>`-".contains(c));
+    text.strip_prefix("READY")
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+}
+
+pub fn is_ready_column(column: &Column) -> bool {
+    column_key(&column.slug) == "ready" || column_key(&column.name) == "ready"
+}
+
+pub fn is_ready_label(name: &str) -> bool {
+    column_key(name) == "ready"
+}
+
+/// The provenance of a DECISION comment: what follows its last `Provenance:`
+/// line, or the whole text when it has none.
+pub fn provenance_of(decision: &str) -> &str {
+    const PHRASE: &str = "Provenance: ";
+    if let Some(rest) = decision.strip_prefix(PHRASE) {
+        return rest;
+    }
+    decision
+        .rfind(&format!("\n{PHRASE}"))
+        .map_or(decision, |i| &decision[i + 1 + PHRASE.len()..])
+}
+
+/// Words, lower-cased, split on anything that is not a letter or a digit.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(str::to_lowercase)
+}
+
+/// Whether the text names the person, by any part of their name as a whole
+/// word: "Ana" and "Ruiz" both name "Ana Ruiz".
+fn names(text: &str, name: &str) -> bool {
+    let parts: Vec<String> = words(name).collect();
+    words(text).any(|w| parts.contains(&w))
+}
+
+/// Whether the text quotes someone: a passage between double quotes of any
+/// common kind, or a Markdown quote line, holding two letters or digits at
+/// least. Single quotes are left out, since an apostrophe is one too.
+fn quotes_words(text: &str) -> bool {
+    let substantial = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).count() >= 2;
+    let pairs = [('"', '"'), ('“', '”'), ('«', '»'), ('„', '“')];
+    let quoted = pairs.iter().any(|&(open, close)| {
+        let mut rest = text;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len_utf8()..];
+            let Some(j) = after.find(close) else {
+                return false;
+            };
+            if substantial(&after[..j]) {
+                return true;
+            }
+            rest = &after[j + close.len_utf8()..];
+        }
+        false
+    });
+    quoted
+        || text
+            .lines()
+            .any(|l| l.trim_start().strip_prefix('>').is_some_and(substantial))
+}
+
+/// A decision of record attributed to the operator carries the operator's
+/// own words. Kaneo credits every write to the key's owner, so under another
+/// key the quote is the only trace that the operator decided.
+pub fn check_provenance(provenance: &str, operator: &str) -> Result<(), RuleError> {
+    if names(provenance, operator) && !quotes_words(provenance) {
+        return Err(RuleError::UnquotedOperator(operator.to_owned()));
+    }
+    Ok(())
 }
 
 pub fn final_column(columns: &[Column]) -> Result<&str, RuleError> {
@@ -1194,6 +1281,81 @@ mod tests {
             .collect();
         assert_eq!(parents, ["epic"]);
         assert!(subtask_parents(&links, "nobody").is_empty());
+    }
+
+    #[test]
+    fn a_ready_is_a_leading_upper_case_word_a_ready_column_or_label() {
+        for text in [
+            "READY",
+            "READY. Ana's go: ok",
+            "  **READY** on the go",
+            "- READY: go",
+            "> READY — go",
+        ] {
+            assert!(is_ready_comment(text), "{text}");
+        }
+        for text in [
+            "Ready for review",
+            "ready",
+            "READYING the branch",
+            "Not READY yet",
+            "DECISION 2026-10-27 — READY",
+        ] {
+            assert!(!is_ready_comment(text), "{text}");
+        }
+        assert!(is_ready_column(&col("ready", "Ready", false)));
+        assert!(is_ready_column(&col("col-7", "Ready", false)));
+        assert!(!is_ready_column(&col(
+            "ready-for-review",
+            "Ready for review",
+            false
+        )));
+        assert!(is_ready_label("Ready"));
+        assert!(!is_ready_label("to-refine"));
+    }
+
+    #[test]
+    fn the_provenance_is_the_decisions_last_part() {
+        let full = decision_comment(
+            now(),
+            &Decision {
+                choice: "Ship",
+                reasoning: "Provenance: is a word here",
+                provenance: "Ana: \"go\"",
+                overruled: None,
+                covers: None,
+            },
+        );
+        assert_eq!(provenance_of(&full), "Ana: \"go\"");
+        assert_eq!(provenance_of("Provenance: x"), "x");
+        assert_eq!(provenance_of("no line"), "no line");
+    }
+
+    #[test]
+    fn a_call_attributed_to_the_operator_must_quote_them() {
+        let op = "Ana Ruiz";
+        for ok in [
+            "Ana, 2026-10-27: \"yes, ship it\"",
+            "Ruiz answered “go ahead”",
+            "Ana's words:\n> ship it tonight",
+            "RUNNER-WEB-7 decided alone: the tests show the fix",
+            "Anabel decided",
+        ] {
+            assert!(check_provenance(ok, op).is_ok(), "{ok}");
+        }
+        for bad in [
+            "Ana decided",
+            "ana, in her session",
+            "Ana's go, see WEB-3",
+            "Ana said \"\" and \"k\"",
+            "Ana said \"yes",
+        ] {
+            assert_eq!(
+                check_provenance(bad, op),
+                Err(RuleError::UnquotedOperator(op.into())),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
