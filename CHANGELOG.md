@@ -6,10 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-02
+
 Agents that share one API key are told apart, and the operator's calls stay the
 operator's. Every comment now ends with a stamp line, which changes the record comment
 formats the README declares public: a parser that reads a record to the end of the
-comment now meets the stamp, so the next release is a major one.
+comment now meets the stamp, hence the major release.
 
 ### Added
 
@@ -177,6 +179,7 @@ The first public release.
 - Release archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`, with `SHA256SUMS` and build provenance attestations.
 
+[3.0.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v3.0.0
 [2.0.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v2.0.0
 [1.3.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.3.0
 [1.2.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.2.0
