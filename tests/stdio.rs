@@ -13,11 +13,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_kaneo-workflow-mcp");
 
 /// What the writer reads from the environment. A test sets them itself, so a
 /// value set where the tests run never leaks into one.
-const WRITER_ENV: [&str; 5] = [
+const WRITER_ENV: [&str; 6] = [
     "KANEO_AGENT",
     "KANEO_SESSION",
     "KANEO_CARD",
     "KANEO_OPERATOR_USER",
+    "KANEO_MAY_PLACE_READY",
     "KANEO_PRESENCE_DIR",
 ];
 
@@ -387,4 +388,41 @@ async fn whoami_prints_the_keys_user_id_and_name() {
     let out = command(&kaneo, &["whoami"]).output().await.unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "u-1\tAna Ruiz\n");
+}
+
+/// The startup lines on stderr, under the agents' key with an operator set.
+/// stdin is closed, so the server stops at the handshake that follows them.
+async fn startup_lines(may_place_ready: Option<&str>) -> String {
+    let kaneo = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/user/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "u-agents", "name": "Agents", "email": "agents@example.com",
+            "image": null, "role": "user", "managedProfileFields": []
+        })))
+        .mount(&kaneo)
+        .await;
+    let mut c = command(&kaneo, &[]);
+    c.env("KANEO_OPERATOR_USER", "u-op");
+    if let Some(v) = may_place_ready {
+        c.env("KANEO_MAY_PLACE_READY", v);
+    }
+    let out = c.output().await.unwrap();
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn the_startup_line_says_when_a_move_into_ready_is_allowed() {
+    const REFUSED: &str = "kaneo-workflow-mcp: the key is not the operator's: a READY, and a DECISION crediting the operator without a quote, are refused\n";
+    const ALLOWED: &str = "kaneo-workflow-mcp: the key is not the operator's: a READY comment or label, and a DECISION crediting the operator without a quote, are refused; a move into Ready is allowed (KANEO_MAY_PLACE_READY)\n";
+    let unset = startup_lines(None).await;
+    assert!(unset.starts_with(REFUSED), "{unset}");
+    for value in ["1", "true"] {
+        let set = startup_lines(Some(value)).await;
+        assert!(set.starts_with(ALLOWED), "{value}: {set}");
+    }
+    // A value it does not know is refused like unset, and named.
+    let typo = startup_lines(Some("yes")).await;
+    let warning = "kaneo-workflow-mcp: warning: KANEO_MAY_PLACE_READY is \"yes\", not 1 or true, so a move into Ready stays refused\n";
+    assert!(typo.starts_with(&format!("{warning}{REFUSED}")), "{typo}");
 }

@@ -131,6 +131,18 @@ async fn refuse_ready(api: &KaneoClient, workspace: &str) -> Result<(), OpError>
     Err(RuleError::ReadyIsOperators(name).into())
 }
 
+/// A card put in a Ready column is a READY too, unless this server was
+/// started with `KANEO_MAY_PLACE_READY`: the operator's own server places the
+/// card on their word. The flag opens only the column. A READY comment and
+/// the `ready` label stay the operator's on every server, and the refusal
+/// does not name the flag, so an agent is not pointed at a way around it.
+async fn refuse_ready_placement(api: &KaneoClient, workspace: &str) -> Result<(), OpError> {
+    if api.writer().is_some_and(|w| w.place_ready().allowed()) {
+        return Ok(());
+    }
+    refuse_ready(api, workspace).await
+}
+
 /// Under a key that is not the operator's, a provenance that names the
 /// operator must quote them.
 async fn check_decision(
@@ -580,7 +592,7 @@ pub async fn file_card(api: &KaneoClient, c: &NewCard<'_>) -> Result<String, OpE
     };
     workflow::check_enter(column, active)?;
     if workflow::is_ready_column(column) {
-        refuse_ready(api, &ws).await?;
+        refuse_ready_placement(api, &ws).await?;
     }
     let goal = match c.serves {
         Some(raw) => {
@@ -875,7 +887,7 @@ pub async fn move_card(
         let to = workflow::resolve_column(&here_columns, wanted)?;
         workflow::check_enter(to, here_active)?;
         if workflow::is_ready_column(to) {
-            refuse_ready(api, workspace_of(&task)?).await?;
+            refuse_ready_placement(api, workspace_of(&task)?).await?;
         }
         if to.slug != task.status {
             api.set_status(&task.id, &to.slug).await?;
@@ -891,7 +903,7 @@ pub async fn move_card(
     let active = workflow::active_column(&columns, dest.description.as_deref().unwrap_or(""))?;
     workflow::check_enter(to, active)?;
     if workflow::is_ready_column(to) {
-        refuse_ready(api, &ws).await?;
+        refuse_ready_placement(api, &ws).await?;
     }
     let moved = api.move_task(&task.id, &dest.id, &to.slug).await?;
     let mut out = render::moved(&ticket_of(&dest.slug, moved.number, &moved.id), &to.slug);

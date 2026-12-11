@@ -519,6 +519,177 @@ async fn an_edit_cannot_become_an_agents_ready_or_unquoted_ruling() {
     assert!(writes(&server).await.is_empty());
 }
 
+/// A client for WEB-COMMANDER with the operator set and
+/// `KANEO_MAY_PLACE_READY` as given.
+fn placing_client(server: &MockServer, may_place_ready: Option<&str>) -> KaneoClient {
+    client_with(
+        server,
+        &Sources {
+            agent: Some("WEB-COMMANDER"),
+            session: Some("s-1"),
+            operator: Some(OPERATOR),
+            may_place_ready,
+            ..Sources::default()
+        },
+    )
+}
+
+/// MOB, a second board of the workspace with a Ready column, so a move can
+/// cross projects. Its project list outranks the board's, which has WEB only.
+async fn second_board(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/project"))
+        .and(query_param("workspaceId", WS))
+        .respond_with(ok_json(json!([
+            {"id": "p-web", "name": "Web", "slug": "WEB", "workspaceId": WS, "description": ""},
+            {"id": "p-mob", "name": "Mobile", "slug": "MOB", "workspaceId": WS, "description": ""}
+        ])))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    get(
+        server,
+        "/api/column/p-mob",
+        json!([
+            {"id": "m0", "slug": "backlog", "name": "Backlog", "isFinal": false},
+            {"id": "m1", "slug": "ready", "name": "Ready", "isFinal": false},
+            {"id": "m3", "slug": "done", "name": "Done", "isFinal": true}
+        ]),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/task/move/t59"))
+        .respond_with(ok_json(json!({
+            "task": {"id": "t59", "number": 3, "projectId": "p-mob"},
+            "sourceProjectId": "p-web", "destinationProjectId": "p-mob"
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/task/p-web"))
+        .respond_with(ok_json(json!({"id": "t60", "number": 60})))
+        .mount(server)
+        .await;
+}
+
+fn into_ready() -> NewCard<'static> {
+    NewCard {
+        project: "WEB",
+        title: "New",
+        description: None,
+        priority: None,
+        column: Some("Ready"),
+        serves: None,
+    }
+}
+
+#[tokio::test]
+async fn the_flag_lets_another_users_key_place_a_card_in_ready() {
+    for value in ["1", "true"] {
+        let server = MockServer::start().await;
+        board(&server, AGENTS).await;
+        second_board(&server).await;
+        let api = placing_client(&server, Some(value));
+        assert_eq!(
+            ops::move_card(&api, "WEB-59", "Ready", None).await.unwrap(),
+            "ok WEB-59 → ready"
+        );
+        assert_eq!(
+            ops::move_card(&api, "WEB-59", "Ready", Some("MOB"))
+                .await
+                .unwrap(),
+            "ok MOB-3 → ready"
+        );
+        assert_eq!(
+            ops::file_card(&api, &into_ready()).await.unwrap(),
+            "ok WEB-60"
+        );
+        let paths: Vec<String> = writes(&server)
+            .await
+            .into_iter()
+            .map(|(m, p, b)| format!("{m} {p} {}", b["status"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "PUT /api/task/status/t59 ready",
+                "PUT /api/task/move/t59 ",
+                "POST /api/task/p-web ready",
+            ],
+            "{value}"
+        );
+        // The flag answers the column alone: the key's user is never read.
+        assert_eq!(reads_of(&server, "/api/user/me").await, 0, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn without_the_flag_or_with_a_value_it_does_not_know_ready_stays_refused() {
+    for value in [None, Some(""), Some("0"), Some("yes"), Some("TRUE")] {
+        let server = MockServer::start().await;
+        board(&server, AGENTS).await;
+        second_board(&server).await;
+        let api = placing_client(&server, value);
+        for project in [None, Some("MOB")] {
+            let err = ops::move_card(&api, "WEB-59", "Ready", project)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), REFUSED_READY, "{value:?} {project:?}");
+        }
+        let err = ops::file_card(&api, &into_ready()).await.unwrap_err();
+        assert_eq!(err.to_string(), REFUSED_READY, "{value:?}");
+        assert!(writes(&server).await.is_empty(), "{value:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_flag_leaves_every_other_ready_the_operators() {
+    let server = MockServer::start().await;
+    board(&server, AGENTS).await;
+    get(
+        &server,
+        "/api/comment/t58",
+        json!([{"id": "c-note", "content": "a note", "createdAt": "2026-10-27T09:00:00.000Z"}]),
+    )
+    .await;
+    let api = placing_client(&server, Some("1"));
+    let err = ops::comment(&api, "WEB-59", "**READY** — Ana's go")
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), REFUSED_READY);
+    let err = ops::edit_comment(&api, "WEB-58", "c-note", "READY. go")
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), REFUSED_READY);
+    let err = ops::label(&api, "WEB-59", "ready").await.unwrap_err();
+    assert_eq!(err.to_string(), REFUSED_READY);
+    let err = ops::decide(&api, now(), "WEB-59", &decision("Ana decided"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("the provenance says Ana Ruiz"),
+        "{err}"
+    );
+    assert!(writes(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_operators_own_key_places_a_card_in_ready_with_or_without_the_flag() {
+    for value in [None, Some("1")] {
+        let server = MockServer::start().await;
+        board(&server, OPERATOR).await;
+        second_board(&server).await;
+        let api = placing_client(&server, value);
+        ops::move_card(&api, "WEB-59", "Ready", None).await.unwrap();
+        ops::move_card(&api, "WEB-59", "Ready", Some("MOB"))
+            .await
+            .unwrap();
+        ops::file_card(&api, &into_ready()).await.unwrap();
+        ops::comment(&api, "WEB-59", "READY. go").await.unwrap();
+        assert_eq!(writes(&server).await.len(), 4, "{value:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_read_of_the_keys_user_fails_the_write_and_is_read_again() {
     let server = MockServer::start().await;

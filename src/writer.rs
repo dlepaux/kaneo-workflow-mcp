@@ -206,9 +206,41 @@ pub struct Sources<'a> {
     pub card: Option<&'a str>,
     /// The operator's Kaneo user id.
     pub operator: Option<&'a str>,
+    /// `KANEO_MAY_PLACE_READY`, as set.
+    pub may_place_ready: Option<&'a str>,
     pub presence_dir: Option<&'a Path>,
     /// The pid whose session the presence state names: the MCP client's.
     pub parent_pid: u32,
+}
+
+/// Whether this server may place a card in a Ready column under a key that
+/// is not the operator's (`KANEO_MAY_PLACE_READY`). It is meant for the one
+/// server the operator gives their go through, so every other server sharing
+/// the agents' key keeps the refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PlaceReady {
+    /// Unset or blank: a move into Ready is the operator's alone.
+    #[default]
+    Refused,
+    /// `1` or `true`.
+    Allowed,
+    /// Any other value. It is refused like unset, so a typo never opens the
+    /// guard, and the startup line names it.
+    Unknown(String),
+}
+
+impl PlaceReady {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("") => Self::Refused,
+            Some("1" | "true") => Self::Allowed,
+            Some(other) => Self::Unknown(other.to_owned()),
+        }
+    }
+
+    pub fn allowed(&self) -> bool {
+        *self == Self::Allowed
+    }
 }
 
 /// The session writing through this server, and the operator check's state.
@@ -225,6 +257,7 @@ pub struct Writer {
     /// Reads of the presence state that fell through to the next source.
     fallbacks: AtomicU64,
     operator: Option<String>,
+    place_ready: PlaceReady,
     /// The id of the user the API key belongs to, read once.
     key_user: OnceLock<String>,
 }
@@ -250,12 +283,14 @@ impl Writer {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned),
+            place_ready: PlaceReady::parse(s.may_place_ready),
             key_user: OnceLock::new(),
         }
     }
 
-    /// `KANEO_AGENT`, `KANEO_SESSION`, `KANEO_CARD`, `KANEO_OPERATOR_USER` and
-    /// `KANEO_PRESENCE_DIR`, and the parent process: the MCP client.
+    /// `KANEO_AGENT`, `KANEO_SESSION`, `KANEO_CARD`, `KANEO_OPERATOR_USER`,
+    /// `KANEO_MAY_PLACE_READY` and `KANEO_PRESENCE_DIR`, and the parent
+    /// process: the MCP client.
     pub fn from_env() -> Self {
         let var = |name| std::env::var(name).ok();
         let dir = var("KANEO_PRESENCE_DIR");
@@ -264,6 +299,7 @@ impl Writer {
             session: var("KANEO_SESSION").as_deref(),
             card: var("KANEO_CARD").as_deref(),
             operator: var("KANEO_OPERATOR_USER").as_deref(),
+            may_place_ready: var("KANEO_MAY_PLACE_READY").as_deref(),
             presence_dir: dir.as_deref().map(Path::new),
             parent_pid: std::os::unix::process::parent_id(),
         })
@@ -358,6 +394,10 @@ impl Writer {
 
     pub fn operator(&self) -> Option<&str> {
         self.operator.as_deref()
+    }
+
+    pub fn place_ready(&self) -> &PlaceReady {
+        &self.place_ready
     }
 
     pub fn key_user(&self) -> Option<&str> {
@@ -712,5 +752,28 @@ mod tests {
         assert_eq!(w.key_user(), None);
         assert_eq!(w.set_key_user("user-a"), "user-a");
         assert_eq!(w.set_key_user("user-b"), "user-a");
+    }
+
+    #[test]
+    fn only_1_or_true_lets_a_server_place_a_card_in_ready() {
+        for (value, want) in [
+            (None, PlaceReady::Refused),
+            (Some(""), PlaceReady::Refused),
+            (Some("  "), PlaceReady::Refused),
+            (Some("1"), PlaceReady::Allowed),
+            (Some("true"), PlaceReady::Allowed),
+            (Some(" true\n"), PlaceReady::Allowed),
+            (Some("0"), PlaceReady::Unknown("0".into())),
+            (Some("false"), PlaceReady::Unknown("false".into())),
+            (Some("yes"), PlaceReady::Unknown("yes".into())),
+            (Some("TRUE"), PlaceReady::Unknown("TRUE".into())),
+        ] {
+            let w = Writer::new(&Sources {
+                may_place_ready: value,
+                ..Sources::default()
+            });
+            assert_eq!(*w.place_ready(), want, "{value:?}");
+            assert_eq!(w.place_ready().allowed(), want == PlaceReady::Allowed);
+        }
     }
 }

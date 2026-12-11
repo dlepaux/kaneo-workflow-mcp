@@ -3,7 +3,12 @@
 
 use std::process::ExitCode;
 
-use kaneo_workflow_mcp::{api::KaneoClient, goals, ops, server::KaneoServer, writer::Writer};
+use kaneo_workflow_mcp::{
+    api::KaneoClient,
+    goals, ops,
+    server::KaneoServer,
+    writer::{PlaceReady, Writer},
+};
 use rmcp::{ServiceExt, transport::stdio};
 
 fn env(name: &str) -> Result<String, String> {
@@ -25,6 +30,8 @@ const HELP: &str = concat!(
     "  KANEO_API_KEY         an API key of that instance (required)\n",
     "  KANEO_OPERATOR_USER   the operator's Kaneo user id: under any other key's user, a READY\n",
     "                        and a DECISION crediting the operator without a quote are refused\n",
+    "  KANEO_MAY_PLACE_READY 1 or true: this server may move or file a card into a Ready column\n",
+    "                        under any key; a READY comment and the ready label stay refused\n",
     "  KANEO_AGENT, KANEO_SESSION, KANEO_CARD, KANEO_PRESENCE_DIR\n",
     "                        where each comment's stamp line gets its agent, session and card\n",
     "\n",
@@ -107,6 +114,11 @@ async fn whoami() -> Result<(), String> {
 async fn operator_check(api: &KaneoClient) {
     let name = env!("CARGO_PKG_NAME");
     let Some(w) = api.writer() else { return };
+    if let PlaceReady::Unknown(value) = w.place_ready() {
+        eprintln!(
+            "{name}: warning: KANEO_MAY_PLACE_READY is {value:?}, not 1 or true, so a move into Ready stays refused"
+        );
+    }
     let Some(operator) = w.operator() else {
         eprintln!(
             "{name}: warning: KANEO_OPERATOR_USER is not set, so nothing is restricted: any key may write a READY"
@@ -117,6 +129,9 @@ async fn operator_check(api: &KaneoClient) {
         Ok(me) if w.set_key_user(&me.id) == operator => {
             eprintln!("{name}: the key is the operator's: nothing is restricted");
         }
+        Ok(_) if w.place_ready().allowed() => eprintln!(
+            "{name}: the key is not the operator's: a READY comment or label, and a DECISION crediting the operator without a quote, are refused; a move into Ready is allowed (KANEO_MAY_PLACE_READY)"
+        ),
         Ok(_) => eprintln!(
             "{name}: the key is not the operator's: a READY, and a DECISION crediting the operator without a quote, are refused"
         ),

@@ -65,6 +65,7 @@ from the environment:
 | `KANEO_AGENT`, `KANEO_SESSION`, `KANEO_CARD` | Who is writing: the agent, its session and the card it works. Each goes into the [stamp](#who-wrote-it) on the comments the server writes. Optional. |
 | `KANEO_PRESENCE_DIR` | A directory of presence state to read the agent, session and card from at each write, in the order [Who wrote it](#who-wrote-it) gives. Optional. |
 | `KANEO_OPERATOR_USER` | The Kaneo user id of the operator, the person whose go a READY is. `kaneo-workflow-mcp whoami`, run with that person's key, prints it. Optional: unset, the server logs a warning at startup and restricts nothing. |
+| `KANEO_MAY_PLACE_READY` | `1` or `true` lets this server move or file a card into a Ready column under a key that is not the operator's. Set it only on the server the operator gives their go through; see [The operator's calls](#the-operators-calls). Optional: unset, a move into Ready is the operator's alone. |
 
 A Claude Code entry, for example:
 
@@ -240,6 +241,14 @@ that is not the operator's it refuses, before writing anything:
 The refusal says why, and to ask the operator to write it themselves. Asking for a READY
 in prose, and setting or removing `operator-decision`, stay open to every key. When the
 key's user cannot be read, the guarded write fails and the next one reads it again.
+
+When the operator gives their go through one session that writes with the shared key,
+set `KANEO_MAY_PLACE_READY=1` (or `true`) on that session's server alone. There,
+`move_card` and `file_card` into a Ready column are allowed under any key, and the
+startup line says so. Everything else above stays refused: a READY comment, an edit that
+makes one, the `ready` label and an unquoted DECISION. Every other server keeps the
+refusal, so set it on no server an agent works through. Unset, blank or any other value
+refuses, and a value the server does not know gets a startup warning.
 
 This guards against an agent's mistake, not an attack: anyone holding the key can call
 Kaneo directly. Whatever acts on a READY must check the Kaneo actor of the write itself.
