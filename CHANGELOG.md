@@ -20,6 +20,10 @@ while every other server sharing the agents' key keeps the 3.0.0 refusal.
   not know is named in a startup warning. The startup line says when a move into Ready
   is allowed.
 
+### Security
+
+- serde_json 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## [3.0.0] - 2026-12-02
 
 Agents that share one API key are told apart, and the operator's calls stay the
