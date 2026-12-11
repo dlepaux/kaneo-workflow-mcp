@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-11
+
+The operator's go can be a card placed in Ready by the one server they give it through,
+while every other server sharing the agents' key keeps the 3.0.0 refusal.
+
+### Added
+
+- `KANEO_MAY_PLACE_READY`: set to `1` or `true`, the server lets a key that is not the
+  operator's move or file a card into a Ready column. A READY comment, an edit that makes
+  one, the `ready` label and a DECISION crediting the operator without a quote stay
+  refused. Unset, blank or any other value keeps the refusal, and a value the server does
+  not know is named in a startup warning. The startup line says when a move into Ready
+  is allowed.
+
 ## [3.0.0] - 2026-12-02
 
 Agents that share one API key are told apart, and the operator's calls stay the
@@ -179,6 +193,7 @@ The first public release.
 - Release archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`, with `SHA256SUMS` and build provenance attestations.
 
+[3.1.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v3.1.0
 [3.0.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v3.0.0
 [2.0.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v2.0.0
 [1.3.0]: https://github.com/dlepaux/kaneo-workflow-mcp/releases/tag/v1.3.0
