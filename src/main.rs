@@ -135,9 +135,18 @@ async fn operator_check(api: &KaneoClient) {
         Ok(_) => eprintln!(
             "{name}: the key is not the operator's: a READY, and a DECISION crediting the operator without a quote, are refused"
         ),
-        Err(e) => eprintln!(
-            "{name}: warning: could not read the key's user ({e}); the first guarded write reads it again"
-        ),
+        Err(e) => {
+            eprintln!(
+                "{name}: warning: could not read the key's user ({e}); the first guarded write reads it again"
+            );
+            // The flag answers a move into Ready before the key's user is
+            // read, so the read failing does not close it.
+            if w.place_ready().allowed() {
+                eprintln!(
+                    "{name}: a move into Ready is allowed under any key (KANEO_MAY_PLACE_READY)"
+                );
+            }
+        }
     }
 }
 

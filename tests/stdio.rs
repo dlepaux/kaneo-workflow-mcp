@@ -393,13 +393,18 @@ async fn whoami_prints_the_keys_user_id_and_name() {
 /// The startup lines on stderr, under the agents' key with an operator set.
 /// stdin is closed, so the server stops at the handshake that follows them.
 async fn startup_lines(may_place_ready: Option<&str>) -> String {
+    let me = ResponseTemplate::new(200).set_body_json(json!({
+        "id": "u-agents", "name": "Agents", "email": "agents@example.com",
+        "image": null, "role": "user", "managedProfileFields": []
+    }));
+    startup_lines_with(me, may_place_ready).await
+}
+
+async fn startup_lines_with(me: ResponseTemplate, may_place_ready: Option<&str>) -> String {
     let kaneo = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/user/me"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "u-agents", "name": "Agents", "email": "agents@example.com",
-            "image": null, "role": "user", "managedProfileFields": []
-        })))
+        .respond_with(me)
         .mount(&kaneo)
         .await;
     let mut c = command(&kaneo, &[]);
@@ -425,4 +430,21 @@ async fn the_startup_line_says_when_a_move_into_ready_is_allowed() {
     let typo = startup_lines(Some("yes")).await;
     let warning = "kaneo-workflow-mcp: warning: KANEO_MAY_PLACE_READY is \"yes\", not 1 or true, so a move into Ready stays refused\n";
     assert!(typo.starts_with(&format!("{warning}{REFUSED}")), "{typo}");
+}
+
+#[tokio::test]
+async fn a_failed_read_at_startup_still_says_a_move_into_ready_is_allowed() {
+    const ALLOWED: &str =
+        "kaneo-workflow-mcp: a move into Ready is allowed under any key (KANEO_MAY_PLACE_READY)\n";
+    let set = startup_lines_with(ResponseTemplate::new(503), Some("1")).await;
+    let mut lines = set.lines();
+    assert!(
+        lines
+            .next()
+            .is_some_and(|l| l.contains("warning: could not read the key's user")),
+        "{set}"
+    );
+    assert!(set.contains(ALLOWED), "{set}");
+    let unset = startup_lines_with(ResponseTemplate::new(503), None).await;
+    assert!(!unset.contains("allowed"), "{unset}");
 }
