@@ -238,7 +238,9 @@ that is not the operator's it refuses, before writing anything:
   name, as a whole word) without quoting them, as `"…"` (or `“…”`, `«…»`, `„…“`) or as a
   line starting `>`. A call the session made alone, with its evidence, is fine.
 
-The refusal says why, and to ask the operator to write it themselves. Asking for a READY
+The refusal says why. The operator's go is the card moved into the board's Ready column,
+on their word, by the one server that may place it (below): a READY comment is no go, and
+nothing reads one. Asking for a READY
 in prose, and setting or removing `operator-decision`, stay open to every key. When the
 key's user cannot be read, the guarded write fails and the next one reads it again.
 
