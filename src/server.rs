@@ -296,7 +296,7 @@ impl KaneoServer {
     }
 
     #[tool(
-        description = "Post a plain comment on a card. A READY is the operator's go: under any other key it is refused, so ask the operator to write it in Kaneo."
+        description = "Post a plain comment on a card. A READY comment is no go and nothing reads one: the operator's go is the card moved into the board's Ready column, on their word, by the one server started with KANEO_MAY_PLACE_READY. A READY comment is refused under any key but the operator's."
     )]
     async fn comment(&self, Parameters(a): Parameters<CommentArgs>) -> CallToolResult {
         result(ops::comment(&self.api, &a.ticket, &a.text).await)

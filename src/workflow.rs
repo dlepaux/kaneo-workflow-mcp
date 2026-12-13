@@ -139,7 +139,7 @@ pub enum RuleError {
     )]
     SecondEpic { column: String, held: String },
     #[error(
-        "a READY is {0}'s go alone, and this API key is not {0}'s (KANEO_OPERATOR_USER): nothing was written; ask {0} to write the READY in Kaneo themselves"
+        "a READY is {0}'s go alone, and this API key is not {0}'s (KANEO_OPERATOR_USER): nothing was written; {0}'s go is the card moved into the board's Ready column on their word, by the server started with KANEO_MAY_PLACE_READY, and a READY comment or the ready label is no go"
     )]
     ReadyIsOperators(String),
     #[error(

@@ -14,7 +14,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const WS: &str = "ws1";
 const OPERATOR: &str = "u-op";
 const AGENTS: &str = "u-agents";
-const REFUSED_READY: &str = "a READY is Ana Ruiz's go alone, and this API key is not Ana Ruiz's (KANEO_OPERATOR_USER): nothing was written; ask Ana Ruiz to write the READY in Kaneo themselves";
+const REFUSED_READY: &str = "a READY is Ana Ruiz's go alone, and this API key is not Ana Ruiz's (KANEO_OPERATOR_USER): nothing was written; Ana Ruiz's go is the card moved into the board's Ready column on their word, by the server started with KANEO_MAY_PLACE_READY, and a READY comment or the ready label is no go";
 
 fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 27, 10, 5, 0).unwrap()
